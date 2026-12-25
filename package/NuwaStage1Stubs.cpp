@@ -37,26 +37,9 @@ bool ml_static_mfree_prepare(uintptr_t, size_t) { return false; }
 int iokit_physical_descriptor_close_notify(void *, void (*)(void *), void *) { return 5; } // KERN_FAILURE (NativeAdrenoPool unused on iOS 27)
 const void *sheng_touch_trace_freeze(uint32_t *total) { if (total) *total = 0; return nullptr; }
 
-// Strong defaults for upstream ArmCpu@13a27d4, GopFramebuffer@53f49cd, Adreno740@0bd6c5e,
-// and RamBlock@847e720 weak_import hooks not yet wired on nuwa.
-// native_ufs_store_readv lives in ShengUfs; native_aks_* live in KeyStoreProbe.cpp;
-// sheng_sched_note_gpu_client_thread / sheng_sched_has_active_gpu_render live in the XNU
-// sheng-edge-prime-cpu patch. Do not stub those here (duplicate strong symbols).
-// Non-weak definitions keep static kernel link clean with zero DYLD_CHAINED_IMPORT entries.
-volatile uint32_t native_external_display_active = 0;
-bool native_dpu_ubwc_ready(void) { return false; }
-volatile int32_t native_dpu9_ubwc_mode = 0;
-void native_dpu_set_scanout_slot(unsigned, uint64_t) {}
-bool native_dpu_retain_ubwc_companion(uint64_t, void **, uint32_t *, uint32_t *, uint32_t *, uint32_t *) { return false; }
-bool native_dpu_ubwc_companion_matches(uint64_t, const void *, bool) { return false; }
-
 // Optional LegacyDisplayProbe.cpp board probes.
-// 24A446 builds do not compile BluetoothProbe.cpp. ShengSleep.cpp weak_imports these
-// two hooks; empty strong definitions avoid a DYLD_CHAINED_IMPORT on the missing symbols.
 #ifndef NUWA_QCA_BLUETOOTH
 void sheng_bluetooth_probe(void) {}
-void sheng_bt_sleep_quiesce(void) {}
-void sheng_bt_sleep_resume(void) {}
 #endif
 #ifndef NUWA_RTC_PERSIST
 void sheng_board_clock_probe(void) {}
@@ -69,20 +52,18 @@ void sheng_software_aes_probe(void) {}
 void sheng_video_probe(void) {}
 #endif
 
-// Strong overrides for BootLog.c weak rings. VideoProbe.cpp / VtHost.cpp own the
-// real arrays when NUWA_VIDEO=1; 24A446 keeps the C7 dimensions so the BootLog
-// externs (vt_host_trace[8][112], native_video_fw_error[6][200],
-// native_video_fw_text[4][100]) cannot overflow. Counts stay 0.
+// Single-element strong overrides for unused BootLog.c weak rings (BootLogDefaults.o);
+// every read in BootLog.c is guarded by its corresponding count/rows/lines/errors == 0.
 #ifndef NUWA_VIDEO
-char vt_host_trace[8][112] = {{0}};
+char vt_host_trace[1][112] = {{0}};
 volatile uint32_t vt_host_trace_count = 0;
 #endif
 char boot_progress_banner_text[1][120] = {{0}};
 volatile unsigned boot_progress_banner_rows = 0;
 #ifndef NUWA_VIDEO
-char native_video_fw_error[6][200] = {{0}};
+char native_video_fw_error[1][200] = {{0}};
 volatile uint32_t native_video_fw_errors = 0;
-char native_video_fw_text[4][100] = {{0}};
+char native_video_fw_text[1][100] = {{0}};
 volatile uint32_t native_video_fw_lines = 0;
 #endif
 

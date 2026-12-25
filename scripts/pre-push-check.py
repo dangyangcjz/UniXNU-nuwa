@@ -6,7 +6,7 @@ Checks:
   2. Patch stack stat & syntax validation (unixnu-patches/*.patch, patches/xnu-11417/*.patch)
   3. Python scripts syntax (`py_compile`) + AST undefined-name & CI-pitfall scanner
   4. Device tree compilation (`dtc` on dts/nuwa.dts, when dtc + sm8550 feed exist)
-  5. Host C/C++ unit tests (thermal, haptics, battery, USB hotplug, anisetted HTTP, wifi_scan, TouchBoard, AudioI2cDiag, audio DSP/fault)
+  5. Host C/C++ unit tests (thermal, haptics, battery, USB hotplug, anisetted HTTP, wifi_scan, TouchBoard, AudioI2cDiag)
   6. Cross-archive symbol hygiene, package/ source references, and XNU printf/IOLog specifier limit (<= 32)
   7. Porting record check (`porting-record.py check`)
 """
@@ -144,8 +144,7 @@ def check_patches():
     step('2. Patch stack stat validation (unixnu-patches + patches/xnu-11417)')
     patches = []
     patches.extend(sorted((DEVICE / 'unixnu-patches').glob('*.patch')))
-    for sub in ('xnuprelink', 'nativemetal', 'adrenometal', 'gopframebuffer', 'adreno740', 'ramblock', 'armcpu'):
-        patches.extend(sorted((DEVICE / 'patches' / sub).glob('*.patch')))
+    patches.extend(sorted((DEVICE / 'patches/nativemetal').glob('*.patch')))
     series = DEVICE / 'patches/xnu-11417/series'
     if series.is_file():
         for raw in series.read_text(encoding='utf-8').splitlines():
@@ -360,24 +359,6 @@ def check_python_scripts():
                              text=True, capture_output=True)
         if res.returncode != 0:
             raise CheckFailure(f'{name} --self-test failed:\n{res.stdout}{res.stderr}')
-    bt_files = (
-        DEVICE / 'scripts/check-bluetooth-22G100-sites.py',
-        DEVICE / 'scripts/test-bluetooth-22G100-sites.py',
-        DEVICE / 'scripts/data/bluetooth-22G100-sites.json',
-    )
-    missing_bt = [str(p.relative_to(DEVICE)).replace('\\', '/') for p in bt_files if not p.is_file()]
-    if missing_bt:
-        raise CheckFailure('bluetooth-22G100 scripts not registered: ' + ', '.join(missing_bt))
-    bt_manifest = json.loads(bt_files[2].read_text(encoding='utf-8'))
-    if not bt_manifest.get('identity') or not bt_manifest.get('site_blocks'):
-        raise CheckFailure('scripts/data/bluetooth-22G100-sites.json missing identity or site_blocks')
-    image = os.environ.get('BLUETOOTH_22G100_IMAGE', '').strip()
-    if image and Path(image).is_file():
-        run_cmd([sys.executable, str(bt_files[0]), image])
-        run_cmd([sys.executable, str(bt_files[1]), image])
-        print('  OK: bluetooth-22G100 site scripts validated against BLUETOOTH_22G100_IMAGE')
-    else:
-        print('  OK: bluetooth-22G100 site scripts registered (manifest parity; binary validation needs BLUETOOTH_22G100_IMAGE)')
     print(f'  OK: {len(scripts)} Python scripts compiled, passed AST audit and new-image self-tests')
 
 
@@ -474,12 +455,6 @@ def check_host_tests():
               '-I', str(DEVICE / 'camera'), str(DEVICE / 'package/tests/nuwa_camera_formats_host.c'), '-o', str(out / ('t_camfmt' + suffix))],
              out / ('t_camfmt' + suffix)),
             ([cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', *san,
-              '-I', str(DEVICE / 'camera'), str(DEVICE / 'package/tests/nuwa_camera_pattern_host.c'), '-o', str(out / ('t_campat' + suffix))],
-             out / ('t_campat' + suffix)),
-            ([cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', *san,
-              '-I', str(DEVICE / 'package'), str(DEVICE / 'package/tests/nuwa_vcp_cfg_host.c'), '-o', str(out / ('t_vcpcfg' + suffix))],
-             out / ('t_vcpcfg' + suffix)),
-            ([cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', *san,
               '-I', str(DEVICE / 'package'), str(DEVICE / 'package/tests/anisetted_http_host.c'), '-o', str(out / ('t_ani' + suffix))],
              out / ('t_ani' + suffix)),
             ([cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', *san,
@@ -488,9 +463,6 @@ def check_host_tests():
             ([cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', *san,
               '-I', str(DEVICE / 'package'), str(DEVICE / 'package/tests/nuwa_ftm5_host.c'), '-o', str(out / ('t_ftm5' + suffix))],
              out / ('t_ftm5' + suffix)),
-            ([cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', *san,
-              '-I', str(DEVICE / 'package'), str(DEVICE / 'package/tests/nuwa_tap_to_wake_host.c'), '-o', str(out / ('t_ttw' + suffix))],
-             out / ('t_ttw' + suffix)),
             ([cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', *san,
               '-I', str(DEVICE / 'package'), str(DEVICE / 'package/tests/nuwa_appsync_host.c'), '-o', str(out / ('t_appsync' + suffix))],
              out / ('t_appsync' + suffix)),
@@ -503,16 +475,6 @@ def check_host_tests():
             ([cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
               '-I', str(DEVICE / 'package'), str(DEVICE / 'package/AudioI2cDiagTests.c'), str(DEVICE / 'package/GeniI2c.c'), '-o', str(out / ('t_i2c' + suffix))],
              out / ('t_i2c' + suffix)),
-            ([cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', *san,
-              '-I', str(DEVICE / 'package'), '-I', str(DEVICE / 'drivers/QcomGeniSpi'),
-              str(DEVICE / 'package/tests/nuwa_ir_host.c'), str(DEVICE / 'drivers/QcomGeniSpi/GeniSpi.c'),
-              '-o', str(out / ('t_ir' + suffix))],
-             out / ('t_ir' + suffix)),
-            ([cc, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', *san,
-              '-I', str(DEVICE / 'drivers/QcomGeniSpi'),
-              str(DEVICE / 'drivers/QcomGeniSpi/Test/geni-spi.c'), str(DEVICE / 'drivers/QcomGeniSpi/GeniSpi.c'),
-              '-o', str(out / ('t_gspi' + suffix))],
-             out / ('t_gspi' + suffix)),
         ]
         soc = DEVICE.parent / 'UniXNU-sm8550-common/kits/Sm8550Platform'
         if (soc / 'Sm8550VideoCc.c').is_file() and (soc / 'Sm8550AppsSmmu.c').is_file():
@@ -542,17 +504,6 @@ def check_host_tests():
             print(f'  {msg}')
             ycbcr = run_cmd([sys.executable, str(DEVICE / 'scripts/check-ycbcr-matrix.py'), '--cxx', cxx]).strip().splitlines()[-1]
             print(f'  {ycbcr}')
-            audio_dsp = run_cmd([sys.executable, str(DEVICE / 'scripts/check-audio-dsp-host.py'),
-                                 '--cc', cc, '--cxx', cxx])
-            for line in audio_dsp.strip().splitlines():
-                print(f'  {line}')
-            audio_gaps = run_cmd([sys.executable, str(DEVICE / 'scripts/check-nuwa-audio-gaps-host.py'),
-                                  '--cc', cc, '--cxx', cxx])
-            for line in audio_gaps.strip().splitlines():
-                print(f'  {line}')
-            qcam = run_cmd([sys.executable, str(DEVICE / 'scripts/check-qcomcamera.py'),
-                            '--cc', cc, '--cxx', cxx, '--no-sanitize']).strip().splitlines()[-1]
-            print(f'  {qcam}')
     batt_cmd = [sys.executable, str(DEVICE / 'scripts/check-battery-host.py'), '--cc', cc]
     if not san:
         batt_cmd.append('--no-sanitize')
@@ -563,44 +514,18 @@ def check_host_tests():
         hotplug_cmd.append('--no-sanitize')
     hotplug = run_cmd(hotplug_cmd).strip().splitlines()[-1]
     print(f'  {hotplug}')
-    sensors_cmd = [sys.executable, str(DEVICE / 'scripts/check-nuwa-sensors-host.py'), '--cc', cc]
-    if not san:
-        sensors_cmd.append('--no-sanitize')
-    sensors = run_cmd(sensors_cmd).strip().splitlines()[-1]
-    print(f'  {sensors}')
-    nfc_cmd = [sys.executable, str(DEVICE / 'scripts/check-nuwa-nfc-host.py'), '--cc', cc]
-    if not san:
-        nfc_cmd.append('--no-sanitize')
-    for line in run_cmd(nfc_cmd).strip().splitlines():
-        print(f'  {line}')
     san = run_cmd([sys.executable, str(DEVICE / 'scripts/sanitize-camera-d64.py'), '--self-test']).strip().splitlines()[-1]
     print(f'  {san}')
     appsync = run_cmd([sys.executable, str(DEVICE / 'scripts/check-appsync-host.py')]).strip().splitlines()[-1]
     print(f'  {appsync}')
     psci = run_cmd([sys.executable, str(DEVICE / 'scripts/check-nuwa-psci-idle-host.py'), '--cc', cc]).strip().splitlines()[-1]
     print(f'  {psci}')
-    armcpu_idle_cmd = [sys.executable, str(DEVICE / 'scripts/check-armcpu-psci-idle-host.py'), '--cc', cc]
-    gpu_power_cmd = [sys.executable, str(DEVICE / 'scripts/check-gpu-power-host.py'), '--cc', cc]
-    if cxx:
-        armcpu_idle_cmd += ['--cxx', cxx]
-        gpu_power_cmd += ['--cxx', cxx]
-    if not san:
-        armcpu_idle_cmd.append('--no-sanitize')
-        gpu_power_cmd.append('--no-sanitize')
-    armcpu_idle = run_cmd(armcpu_idle_cmd).strip().splitlines()[-1]
-    print(f'  {armcpu_idle}')
-    gpu_power = run_cmd(gpu_power_cmd).strip().splitlines()[-1]
-    print(f'  {gpu_power}')
     checkdirs = run_cmd([sys.executable, str(DEVICE / 'scripts/check-union-root-checkdirs-host.py')]).strip().splitlines()[-1]
     print(f'  {checkdirs}')
     board_overrides = run_cmd([sys.executable, str(DEVICE / 'scripts/check-board-overrides.py')]).strip().splitlines()[-1]
     print(f'  {board_overrides}')
     nm_mig = run_cmd([sys.executable, str(DEVICE / 'scripts/check-nativemetal-migration.py')]).strip().splitlines()[-1]
     print(f'  {nm_mig}')
-    backport = run_cmd([sys.executable, str(DEVICE / 'scripts/check-gop-adreno-backport.py')]).strip().splitlines()[-1]
-    print(f'  {backport}')
-    devvp_put = run_cmd([sys.executable, str(DEVICE / 'scripts/check-offline-owner-devvp-put.py')]).strip().splitlines()[-1]
-    print(f'  {devvp_put}')
 
 
 def check_symbol_hygiene():

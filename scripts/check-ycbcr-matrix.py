@@ -5,8 +5,7 @@ Reconstructs `defaultSurfaceYCbCrMatrix` and `surfaceYCbCrMatrix` from the added
 patches/adrenometal/0012-ycbcr-matrix-default-bt709.patch, compiles them with mock
 CoreFoundation/IOSurface stand-ins, and verifies explicit matrix mappings plus the
 BT.709 default for untagged HD 420v/x420 surfaces. Also checks that VtHost Dpba/Epba
-set IOSurfaceProperties through one helper: HD 8-bit 420v gets ITU_R_709_2, while SD and
-10-bit x420 stay empty.
+keep IOSurfaceProperties empty (no hardcoded host matrix overriding stream tags).
 """
 import argparse
 import os
@@ -72,20 +71,9 @@ def check_vthost_attributes():
     enc = vt[vt.index('void encoderPixelBufferAttributes(Session *s)'):vt.index('// esta: the encoder')]
     for name, body in (('Dpba', dec), ('Epba', enc)):
         require('p->string("IOSurfaceProperties")' in body, f'{name} missing IOSurfaceProperties key')
-        require('surfaceProperties(p, s)' in body, f'{name} must build IOSurfaceProperties through surfaceProperties()')
-        require('YCbCrMatrix' not in body, f'{name} must not inline the YCbCr matrix policy')
-    helper_start = vt.index('constexpr uint32_t kHdYcbcrMatrixMinDimension = 960;')
-    helper = vt[helper_start:vt.index('// Epba:', helper_start)]
-    for needle in ('bool defaultHdYcbcrMatrix(const Session *s)',
-                   'if (!s || s->tenBit) return false;',
-                   's->width > s->height ? s->width : s->height',
-                   'maxDimension >= kHdYcbcrMatrixMinDimension',
-                   'int surfaceProperties(Plist *p, const Session *s)',
-                   'p->dict(nullptr, nullptr, 0)',
-                   'p->string("IOSurfaceYCbCrMatrix")',
-                   'p->string("ITU_R_709_2")',
-                   'return p->dict(keys, values, 1);'):
-        require(needle in helper, f'VtHost surfaceProperties helper missing {needle!r}')
+        require('p->dict(nullptr, nullptr, 0)' in body, f'{name} IOSurfaceProperties must stay an empty dict')
+        require('YCbCrMatrix' not in body, f'{name} must not hardcode a host YCbCr matrix')
+    require('IOSurfaceYCbCrMatrix' not in vt, 'VtHost must not hardcode IOSurfaceYCbCrMatrix')
 
 
 def run_harness(functions, cxx, compiler):
@@ -241,7 +229,7 @@ def main():
         _, compiler = find_cxx()
         require(compiler is not None, 'neither clang++ nor g++ found in PATH')
     run_harness(functions, Path(compiler).name, compiler)
-    print('PASS: AdrenoMetal 0012 YCbCr matrix default (BT.709 HD 420v/x420, explicit tags, BT.601 SD/full-range) and VtHost HD 8-bit 420v IOSurfaceYCbCrMatrix default')
+    print('PASS: AdrenoMetal 0012 YCbCr matrix default (BT.709 HD 420v/x420, explicit tags, BT.601 SD/full-range) and VtHost empty IOSurfaceProperties')
 
 
 if __name__ == '__main__':

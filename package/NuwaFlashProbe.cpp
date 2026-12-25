@@ -18,12 +18,6 @@ extern "C" {
 #include "NuwaFlashCore.h"
 }
 
-// Shared with NuwaHapticsProbe.cpp: one SPMI PMIC-arbiter (EE 0) transaction at a time.
-// The two probes collided with BR_STATUS_ERRORS (rc=2) at t=18 s on d202b9c before this
-// gate; with it, both probes can initialize at 500 ms without interleaving commands.
-extern "C" void nuwa_spmi_arb_lock(void);
-extern "C" void nuwa_spmi_arb_unlock(void);
-
 // [0] stage (0 off, 1 mapped, 2 hw ready, negative error step), [1] APID, [2] owner,
 // [3] revision << 16 | type << 8 | subtype, [4] torch_on, [5] torch_ma,
 // [6] status1 << 16 | status2 << 8 | status3, [7] errors, [8] last_rc,
@@ -68,25 +62,21 @@ int findPpid(uint32_t ppid, int *owner_out) {
 
 int flashRead8(void *, uint8_t reg, uint8_t *val) {
     if (gApid < 0) return -19;
-    nuwa_spmi_arb_lock();
     int rc = br_read8(gObs.va, &gArb, gApid, reg, val);
     for (unsigned retry = 0; rc == 2 && retry < 3u; ++retry) {
         IODelay(50);
         rc = br_read8(gObs.va, &gArb, gApid, reg, val);
     }
-    nuwa_spmi_arb_unlock();
     return rc;
 }
 
 int flashWrite8(void *, uint8_t reg, uint8_t val) {
     if (gApid < 0 || gOwner != gArb.ee) return -13;
-    nuwa_spmi_arb_lock();
     int rc = br_write8(gChn.va, gApid, reg, val);
     for (unsigned retry = 0; rc == 2 && retry < 3u; ++retry) {
         IODelay(50);
         rc = br_write8(gChn.va, gApid, reg, val);
     }
-    nuwa_spmi_arb_unlock();
     return rc;
 }
 
@@ -143,10 +133,7 @@ struct sysctl_oid flashOid;
 
 void flashThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "nuwa-flash");
-    // 500 ms (was 21000 ms): the shared nuwa_spmi_arb_lock now serializes every SPMI
-    // transaction with NuwaHapticsProbe.cpp, so the flashlight no longer waits out the
-    // haptics delay to avoid the arbiter collision.
-    IOSleep(500);
+    IOSleep(21000);
     gArb.ee = 0;
     if (!mapWindow(gCore, kCore, 0x3000) || !mapWindow(gCnfg, kCnfg, 0x4000)) { fail(1, -12); return; }
     gArb.core = gCore.va; gArb.cnfg = gCnfg.va;
@@ -219,10 +206,6 @@ extern "C" void nuwa_flash_probe(void) {
     thread_t th = nullptr;
     if (kernel_thread_start(flashThread, nullptr, &th) == KERN_SUCCESS && th) thread_deallocate(th);
     else native_flash_stats[0] = -2;
-}
-
-extern "C" bool nuwa_flash_available(void) {
-    return __atomic_load_n(&native_flash_stats[0], __ATOMIC_ACQUIRE) == 2;
 }
 
 extern "C" int nuwa_flash_torch_set(uint32_t current_ma) {

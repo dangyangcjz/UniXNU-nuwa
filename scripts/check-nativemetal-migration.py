@@ -1,21 +1,17 @@
 #!/usr/bin/env python3
 """Static and patch-apply validation for UniXNU/NativeMetal iOS 18.6.2 (22G100) migration."""
 import argparse
-import io
 from pathlib import Path
 import subprocess
-import tarfile
-import tempfile
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_NM_REV = '7b8620cbd28a257d87d67d1ce3298dd4ad7f8911'
+EXPECTED_NM_REV = '24d15979cf470f90b312c2c5db42f41a80638e0b'
 EXPECTED_PATCHES = (
     '0001-ios18-publish-marker-sdk-and-runtime-compat.patch',
     '0002-nuwa-ios18-backboardd-quartzcore-and-backlight.patch',
     '0003-air-to-nir-legacy-store-old-and-inline-inttoptr-sampler.patch',
     '0004-ios18-camera-photos-xr10-and-compressed-fixes.patch',
-    '0005-nil-texture-diagnostics.patch',
 )
 
 
@@ -51,8 +47,7 @@ def main():
     raw14 = p0014.read_bytes()
     require(b'\r\n' not in raw14, '0014-nuwa-ios18-native-metal.patch contains CRLF')
     text14 = raw14.decode('utf-8')
-    for needle in ('os_abi = ["ios-18.6.2-22G100", "ipados-27.0.1-24A446"',
-                   '677cdbbbf86035ee912ffb716b95d8339c5664fe', "'ios18'", 'build-native-metal-plugin.py',
+    for needle in ('id = "NativeMetal"', EXPECTED_NM_REV, "'ios18'", 'build-native-metal-plugin.py',
                    'resolve_gpu_backend', 'build_native_plugin', '/System/Library/Frameworks/IOKit.framework/IOKit',
                    'pack_air_mtlb', 'generate_scanout_mtlb_header', 'NUWA_HAS_SCANOUT_MTLB'):
         require(needle in text14, f'0014 missing expected token: {needle}')
@@ -128,74 +123,6 @@ def main():
     require('500u && rawMtlFmt <= 505u' not in t4_added,
             '0004 must not add 500..505 back into bindBiPlanarYCbCr')
 
-    t5 = patch_texts[EXPECTED_PATCHES[4]]
-    for needle in (
-        'if (seq >= 2048u || !fmt) return;',
-        'nm_v2_note_nil_tex',
-        'nm_v2_format_nil_tex_stats',
-        'nmv2-niltex total=%llu ovf=%u',
-        'niltex=%llu niltex_ovf=%u',
-        'fourcc=0x%08x plane=%u/%u',
-        'sNilTexOverflow',
-    ):
-        require(needle in t5, f'0005 missing expected token: {needle}')
-    t5_added = '\n'.join(
-        ln[1:] for ln in t5.splitlines()
-        if ln.startswith('+') and not ln.startswith('+++')
-    )
-    nil_tex_calls = []
-    pos = 0
-    marker = 'nm_v2_log_nil_tex('
-    while True:
-        idx = t5_added.find(marker, pos)
-        if idx < 0:
-            break
-        depth = 1
-        i = idx + len(marker)
-        in_str = False
-        while i < len(t5_added) and depth > 0:
-            ch = t5_added[i]
-            if ch == '"' and (i == 0 or t5_added[i - 1] != '\\'):
-                in_str = not in_str
-            elif not in_str:
-                if ch == '(':
-                    depth += 1
-                elif ch == ')':
-                    depth -= 1
-            i += 1
-        require(depth == 0, '0005 has unterminated nm_v2_log_nil_tex(...) call')
-        arg_str = t5_added[idx + len(marker):i - 1]
-        if 'const char *' not in arg_str and 'NmV2Device *' not in arg_str:
-            args_list = []
-            cur = []
-            d = 0
-            s = False
-            for j, ch in enumerate(arg_str):
-                if ch == '"' and (j == 0 or arg_str[j - 1] != '\\'):
-                    s = not s
-                elif not s:
-                    if ch == '(':
-                        d += 1
-                    elif ch == ')':
-                        d -= 1
-                    elif ch == ',' and d == 0:
-                        args_list.append(''.join(cur).strip())
-                        cur = []
-                        continue
-                cur.append(ch)
-            if cur:
-                args_list.append(''.join(cur).strip())
-            nil_tex_calls.append(args_list)
-        pos = i
-    require(len(nil_tex_calls) >= 27,
-            f'0005 expected >= 27 nm_v2_log_nil_tex calls, found {len(nil_tex_calls)}')
-    for call_args in nil_tex_calls:
-        if any('surfFourCC' in a for a in call_args):
-            require(len(call_args) == 9,
-                    f'0005 nm_v2_log_nil_tex call with surfFourCC must pass 9 args (got {len(call_args)}): {call_args}')
-            require(call_args[5] in ('nullptr', 'st->_dev'),
-                    f'0005 nm_v2_log_nil_tex 6th arg (dev) must be nullptr or st->_dev (got {call_args[5]!r}): {call_args}')
-
     board = tomllib.loads((ROOT / 'board.toml').read_text(encoding='utf-8'))
     require(board['payload']['runtime'].get('gpu_backend') == 'native',
             'board.toml [payload.runtime].gpu_backend must be "native"')
@@ -231,23 +158,10 @@ def main():
             require('[e textureBarrier]' not in v2_code,
                     'applied NativeAdrenoMetalV2.mm still calls API_UNAVAILABLE(ios) [e textureBarrier]')
         else:
-            # Patches are applied sequentially by CI; later patches may depend on
-            # context introduced by earlier ones (e.g. 0005 diagnostics after 0004).
-            archive = subprocess.run(['git', '-C', str(nm_src), 'archive', 'HEAD'],
-                                     check=True, stdout=subprocess.PIPE)
-            with tempfile.TemporaryDirectory(prefix='nm-patch-seq-') as tmp:
-                with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tf:
-                    tf.extractall(tmp)
-                for name in EXPECTED_PATCHES:
-                    patch = str((nm_dir / name).resolve())
-                    res = subprocess.run(['git', 'apply', '--check', patch], cwd=tmp,
-                                         text=True, capture_output=True)
-                    require(res.returncode == 0,
-                            f'{name} failed sequential git apply --check:\n{res.stdout}{res.stderr}')
-                    res = subprocess.run(['git', 'apply', patch], cwd=tmp,
-                                         text=True, capture_output=True)
-                    require(res.returncode == 0,
-                            f'{name} failed sequential git apply:\n{res.stdout}{res.stderr}')
+            for name in EXPECTED_PATCHES:
+                res = subprocess.run(['git', '-C', str(nm_src), 'apply', '--check', str((nm_dir / name).resolve())],
+                                     text=True, capture_output=True)
+                require(res.returncode == 0, f'{name} failed git apply --check on {nm_src}:\n{res.stdout}{res.stderr}')
 
     print(f'PASS: NativeMetal iOS 18 migration checks ({len(EXPECTED_PATCHES)} patches, 0014, board.toml, package.yml, zero @synchronized/@try)')
 

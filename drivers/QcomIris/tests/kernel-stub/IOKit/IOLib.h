@@ -4,7 +4,5 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-static inline void *IOMalloc(size_t n) { return malloc(n); }
 static inline void *IOMallocZero(size_t n) { return calloc(1, n); }
-static inline void IOFree(void *p, size_t) { free(p); }
 #endif

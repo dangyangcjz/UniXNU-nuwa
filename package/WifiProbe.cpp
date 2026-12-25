@@ -84,15 +84,11 @@ volatile uint32_t native_wifi_mhi_ms[8];
 // The WiFi module's messages: a ring of 512 lines, newest at native_wifi_text_n - 1.
 char native_wifi_text[512][112]; volatile uint32_t native_wifi_text_n;
 // The same messages of level 6 and below (notices, warnings, errors) in a ring of their own, which the driver's debug lines do not push out.
-char native_wifi_note[128][112]; volatile uint32_t native_wifi_note_n;
-// T2 PCIe ASPM L1 telemetry: [0] ready, [1] supported, [2] enabled, [3] rc_lnkcap, [4] ep_lnkcap, [5] rc_lnkctl<<16 | ep_lnkctl.
-// Firmware load clears ASPM (endpointLinkSetup). L1 is opt-in after MSI attach via boot-arg wifi-aspm=1.
-volatile uint32_t native_wifi_aspm[6];}
+char native_wifi_note[128][112]; volatile uint32_t native_wifi_note_n;}
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp");
 extern "C" void sheng_wifi_net_start(const uint8_t mac[6]);
-extern "C" void sheng_wifi_awdl_start(const uint8_t mac[6]);
 namespace {
 constexpr uint64_t kGcc = 0x100000, kTlmm = 0xf100000, kParf = 0x1c00000, kDbi = 0x60000000, kPhy = 0x1c06000, kTcsrClkref = 0x1fd5000;
 constexpr uint64_t kAtu = 0x60001000, kConfig = 0x60100000;
@@ -324,10 +320,9 @@ int powerRails(bool shared, bool pcie, bool on = true) {
     // so the active ones are 0 to 2; sleep and wake TCSs are only run by the solver on a low power entry or exit
     const unsigned tcs = 0;
     native_wifi_stats[21] = r[0];
-    // Enable only TCS 0's completion latch and never touch TCS 2's IRQ bit (shared by CpuFreq/Audio/Touch
-    // via status polling; enabling bit 2 causes an unhandled level-IRQ storm on CPU 0).
+    // the done interrupt of the active TCSs stays enabled, as the RSC driver leaves it: the latch in the status register needs it.
     // [26] the DRV's TCS configuration register (TCS count per DRV, commands per TCS), [27] the interrupt enable register afterwards, [28] the DRV id
-    r[kRscTcs / 4] = (r[kRscTcs / 4] & ~0x4u) | 1u;
+    r[kRscTcs / 4] = 7u;
     __asm__ volatile("dsb sy" ::: "memory");
     native_wifi_stats[26] = r[0x0c / 4];
     native_wifi_stats[27] = r[kRscTcs / 4];
@@ -1019,51 +1014,6 @@ int pFwGet(const char *path, const uint8_t **data, size_t *size) {
 
 // Configuration space of the endpoint: 32-bit accesses through the iATU window; offsets with bit 31 set are relative to the PCI Express capability.
 uint32_t gPcieCap, gMsiCap;
-
-// PCIe ASPM L1 (PCIe Base Spec: LNKCAP +0x0c bit 11, LNKCTL +0x10 bits [1:0]).
-// Inlined here so WifiProbe does not pull ShengPowerBus.h.
-#define SHENG_PCIE_LNKCAP_ASPM_L1  (1u << 11)
-#define SHENG_PCIE_LNKCTL_ASPM_MASK 0x3u
-#define SHENG_PCIE_LNKCTL_ASPM_L1   0x2u
-static inline int sheng_pcie_aspm_l1_supported(uint32_t rc_lnkcap, uint32_t ep_lnkcap) {
-    return ((rc_lnkcap & SHENG_PCIE_LNKCAP_ASPM_L1) != 0u &&
-            (ep_lnkcap & SHENG_PCIE_LNKCAP_ASPM_L1) != 0u) ? 1 : 0;
-}
-static inline uint32_t sheng_pcie_aspm_l1_word(uint32_t cur_lnkctl, int enable) {
-    return (cur_lnkctl & ~SHENG_PCIE_LNKCTL_ASPM_MASK) |
-           (enable ? SHENG_PCIE_LNKCTL_ASPM_L1 : 0u);
-}
-IOLock *gAspmLock;
-volatile uint32_t gAspmReady, gAspmSupported, gAspmEnabled;
-constexpr uint32_t kRcLinkCap = 0x7c;
-int applyWifiAspmLocked(bool enable) {
-    if (!gCfg || !gDbi || !gPcieCap) return -1;
-    const uint32_t rcCap = gDbi[kRcLinkCap / 4];
-    const uint32_t epCap = gCfg[(gPcieCap + 0x0c) / 4];
-    const int sup = sheng_pcie_aspm_l1_supported(rcCap, epCap);
-    native_wifi_aspm[1] = (uint32_t)sup;
-    native_wifi_aspm[3] = rcCap;
-    native_wifi_aspm[4] = epCap;
-    if (enable && !sup) return -3;
-    if (enable) {
-        gDbi[kLinkControl / 4] = sheng_pcie_aspm_l1_word(gDbi[kLinkControl / 4], 1);
-        __asm__ volatile("dsb sy" ::: "memory");
-        gCfg[(gPcieCap + 0x10) / 4] = sheng_pcie_aspm_l1_word(gCfg[(gPcieCap + 0x10) / 4], 1);
-        __asm__ volatile("dsb sy" ::: "memory");
-    } else {
-        gCfg[(gPcieCap + 0x10) / 4] = sheng_pcie_aspm_l1_word(gCfg[(gPcieCap + 0x10) / 4], 0);
-        __asm__ volatile("dsb sy" ::: "memory");
-        gDbi[kLinkControl / 4] = sheng_pcie_aspm_l1_word(gDbi[kLinkControl / 4], 0);
-        __asm__ volatile("dsb sy" ::: "memory");
-    }
-    const uint32_t rcCtl = gDbi[kLinkControl / 4] & 0xffffu;
-    const uint32_t epCtl = gCfg[(gPcieCap + 0x10) / 4] & 0xffffu;
-    native_wifi_aspm[5] = (rcCtl << 16) | epCtl;
-    const bool nowOn = ((rcCtl & SHENG_PCIE_LNKCTL_ASPM_L1) != 0u) && ((epCtl & SHENG_PCIE_LNKCTL_ASPM_L1) != 0u);
-    __atomic_store_n(&gAspmEnabled, nowOn ? 1u : 0u, __ATOMIC_RELEASE);
-    native_wifi_aspm[2] = nowOn ? 1u : 0u;
-    return 0;
-}
 int findCaps() {
     uint8_t cap = (uint8_t)(gCfg[0x34 / 4] & 0xff);
     for (unsigned guard = 0; cap >= 0x40 && guard < 48; ++guard) {
@@ -1102,7 +1052,6 @@ void netStart() {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     // macOS: WifiNet.cpp defines no classes there (en0 is ShengEthernet of the original IONetworkingFamily).
     sheng_wifi_net_start(status.mac);
-    sheng_wifi_awdl_start(status.mac);
 #else
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {native_wifi_logf(3, "wifi: network classes: no module handle"); return;}
@@ -1110,7 +1059,6 @@ void netStart() {
     const OSReturn r = OSMetaClass::postModLoad(handle);
     if (r) {native_wifi_logf(3, "wifi: network classes not registered: %d", (int)r); return;}
     sheng_wifi_net_start(status.mac);
-    sheng_wifi_awdl_start(status.mac);
 #endif
 }
 
@@ -1157,15 +1105,6 @@ void msiWait(unsigned ms) {
 }  // namespace
 // The network side calls this after it queued a frame: the WiFi thread sends it now instead of at its next wake.
 extern "C" void sheng_wifi_wake(void) {__atomic_store_n(&gMsiWake, 1u, __ATOMIC_RELEASE); thread_wakeup(event_t(&gMsiWake));}
-extern "C" int sheng_wifi_aspm_control(int set, int value) {
-    if (__atomic_load_n(&gAspmReady, __ATOMIC_ACQUIRE) == 0u || !gAspmLock) return -1;
-    if (!set) return (int)__atomic_load_n(&gAspmEnabled, __ATOMIC_ACQUIRE);
-    if (value < 0 || value > 1) return -2;
-    IOLockLock(gAspmLock);
-    const int rc = applyWifiAspmLocked(value != 0);
-    IOLockUnlock(gAspmLock);
-    return rc;
-}
 namespace {
 
 struct ControlClient {uint64_t session; uint32_t unit;};
@@ -1279,7 +1218,6 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
     board.bar = const_cast<uint32_t *>(m); board.bar_len = barBytes; board.device_id = (uint16_t)(gCfg[0] >> 16); board.msi_cap = (uint16_t)gMsiCap; board.irq_base = 1000;
     board.cfg_read = pCfgRead; board.cfg_write = pCfgWrite; board.msi_target = pMsiTarget; board.map_phys = nullptr;
     board.diagnostics = diagnostics;   // log-wifi=1: the module also asks the firmware for its receive statistics ("wifi: fw stats" lines)
-    { uint32_t mrrs = 512; PE_parse_boot_argn("wifi-mrrs", &mrrs, sizeof mrrs); board.pci_mrrs = static_cast<uint16_t>(mrrs); }
     // the board's address window for the endpoint to reach sleep clock and sibling blocks is already set up by the earlier stages
     st[0] = 20;
     Fw firmware{};
@@ -1299,28 +1237,6 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
     nw_wifi_irq_mode(gMsiAttached);
     pLog(6, msi ? "wifi: MSI line not attached, polling" : "wifi: MSI line attached (SPI 141), sleeping between interrupts");
     if (msi) native_wifi_logf(4, "wifi: MSI attach result %d", msi);
-    // ASPM stays off through firmware load (endpointLinkSetup). Opt in only after MSI is up.
-    if (!gAspmLock) gAspmLock = IOLockAlloc();
-    if (gAspmLock && gCfg && gDbi && gPcieCap) {
-        IOLockLock(gAspmLock);
-        const uint32_t rcCap = gDbi[kRcLinkCap / 4];
-        const uint32_t epCap = gCfg[(gPcieCap + 0x0c) / 4];
-        const int sup = sheng_pcie_aspm_l1_supported(rcCap, epCap);
-        native_wifi_aspm[0] = 1u;
-        native_wifi_aspm[1] = (uint32_t)sup;
-        native_wifi_aspm[3] = rcCap;
-        native_wifi_aspm[4] = epCap;
-        native_wifi_aspm[5] = ((gDbi[kLinkControl / 4] & 0xffffu) << 16) | (gCfg[(gPcieCap + 0x10) / 4] & 0xffffu);
-        __atomic_store_n(&gAspmSupported, (uint32_t)sup, __ATOMIC_RELEASE);
-        __atomic_store_n(&gAspmReady, 1u, __ATOMIC_RELEASE);
-        uint32_t wantAspm = 0u;
-        PE_parse_boot_argn("wifi-aspm", &wantAspm, sizeof wantAspm);
-        if (wantAspm != 0u && gMsiAttached && sup) {
-            (void)applyWifiAspmLocked(true);
-            native_wifi_logf(6, "wifi: PCIe ASPM L1 enabled (rc/ep=%08x)", native_wifi_aspm[5]);
-        }
-        IOLockUnlock(gAspmLock);
-    }
     uint64_t nextReport = 0, sliceStarted = pNowNs(), reportStarted = sliceStarted;
     uint64_t activeNs = 0, longestStep = 0, rounds = 0, yields = 0, reportedCpu = thread_get_runtime_self();
     uint32_t reportedFrames = 0, reportedMsis = 0;

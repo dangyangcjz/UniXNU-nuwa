@@ -55,11 +55,6 @@ def require(v, why):
         raise SystemExit(why)
 
 
-def formatted_rows(values, template, per=8):
-    return '\n'.join('    ' + ', '.join(template.format(v) for v in values[i:i + per]) + ','
-                     for i in range(0, len(values), per))
-
-
 def sha(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
@@ -417,50 +412,10 @@ for sdir, rel in ((hid_src / 'IOHIDFamily', 'IOKit/hid'), (hid_src / 'IOHIDSyste
         shutil.copyfile(p, dst / p.name)
 mac_kernel_hdrs = Path(hdr_report['sdk']) / 'System/Library/Frameworks/Kernel.framework/Versions/A/Headers'
 
-# 22G100 IOHIDEventDriver table and event constructors (only when a qualified fixture exists for this build).
-hid_abi = json.loads(abi_fixture('hid-device').read_text())
-hid_event_path = abi_fixture('hid-event')
-hid_event = json.loads(hid_event_path.read_text()) if hid_event_path.is_file() else None
-HID_EVENT_HEADER = OUT / 'NuwaSensorEventAbi.h'
-if hid_event:
-    require(hid_event.get('kernelcache_sha256') == hid_abi.get('kernelcache_sha256'),
-            'hid-event kernelcache pin matches hid-device')
-    ev_slide = int(hid_event.get('collection_slide', '0x0'), 16)
-    ev_driver_slots = [(int(t, 16) + ev_slide, int(d, 16)) for t, d in hid_event['driver_slots']]
-    ev_slot_count = int(hid_event['driver_slot_count'])
-    require(ev_slot_count == len(ev_driver_slots) == 220, 'hid-event driver slots')
-    require(all(d <= 0xffff for _, d in ev_driver_slots), 'hid-event slot diversity is 16-bit')
-    ev_methods = {k: int(v) for k, v in hid_event['driver_methods'].items()}
-    require(ev_methods == {'setProperties': 44, 'dispatchEvent': 198, 'copyEvent': 201},
-            'hid-event driver method slots')
-    ev_bindings = {n: int(v, 16) + ev_slide for n, v in hid_event['bindings'].items()}
-    for slot, name in ((44, '_nuwa_hid_driver_set_properties'), (198, '_nuwa_hid_driver_dispatch_event'),
-                       (201, '_nuwa_hid_driver_copy_event')):
-        require(ev_bindings.get(name) == ev_driver_slots[slot][0],
-                f'hid-event {name} matches driver slot {slot}')
-    HID_EVENT_HEADER.write_text(
-        '// SPDX-License-Identifier: BSD-2-Clause-Patent\n#pragma once\n#include <stdint.h>\n'
-        '#define NUWA_HID_EVENT_ABI 1\n'
-        f'static constexpr unsigned kNuwaDriverSlotCount = {ev_slot_count}u;\n'
-        f'static constexpr unsigned kNuwaDriverSetPropertiesSlot = {ev_methods["setProperties"]}u;\n'
-        f'static constexpr unsigned kNuwaDriverDispatchSlot = {ev_methods["dispatchEvent"]}u;\n'
-        f'static constexpr unsigned kNuwaDriverCopyEventSlot = {ev_methods["copyEvent"]}u;\n'
-        f'static constexpr uintptr_t kNuwaOriginalHidDriverVtable = {int(hid_event["driver_vtable"], 16) + ev_slide:#x}ULL;\n'
-        'static constexpr uintptr_t kNuwaDriverSlotTargets[kNuwaDriverSlotCount] = {\n'
-        + formatted_rows([t for t, _ in ev_driver_slots], '{:#x}ULL') + '\n};\n'
-        'static constexpr uint16_t kNuwaDriverSlotDiversities[kNuwaDriverSlotCount] = {\n'
-        + formatted_rows([d for _, d in ev_driver_slots], '{:#x}u') + '\n};\n')
-else:
-    HID_EVENT_HEADER.write_text('// SPDX-License-Identifier: BSD-2-Clause-Patent\n#pragma once\n#define NUWA_HID_EVENT_ABI 0\n')
-
 compile_cpp(DEVICE / 'drivers/ShengHidInput/NativeHidInput.cpp', OUT / 'NativeHidInput.o',
             extra=('-DNATIVE_HID_SOURCE_API=1',),
             includes=('-I', str(hid_inc), '-idirafter', str(mac_kernel_hdrs)))
 compile_cpp(KITS / 'HidInputProbe.cpp', OUT / 'HidInputProbe.o')
-compile_cpp(KITS / 'NuwaSensorHid.cpp', OUT / 'NuwaSensorHid.o',
-            extra=('-DNATIVE_HID_SOURCE_API=1', '-I', str(OUT)),
-            includes=('-I', str(hid_inc), '-idirafter', str(mac_kernel_hdrs)))
-compile_cpp(KITS / 'NuwaSensorsProbe.cpp', OUT / 'NuwaSensorsProbe.o', ('-I', str(KITS)))
 compile_cpp(KITS / 'ButtonProbe.cpp', OUT / 'ButtonProbe.o', ('-I', str(KITS)))
 compile_cpp(KITS / 'NuwaFtm5Touch.cpp', OUT / 'NuwaFtm5Touch.o', ('-I', str(KITS)))
 compile_cpp(KITS / 'CpuFreqProbe.cpp', OUT / 'CpuFreqProbe.o', ('-I', str(KITS)))
@@ -468,7 +423,6 @@ compile_cpp(KITS / 'ThermalProbe.cpp', OUT / 'ThermalProbe.o', ('-I', str(KITS))
 compile_cpp(KITS / 'NuwaPanelProbe.cpp', OUT / 'NuwaPanelProbe.o', ('-I', str(KITS)))
 compile_cpp(KITS / 'NuwaHapticsProbe.cpp', OUT / 'NuwaHapticsProbe.o', ('-I', str(KITS)))
 compile_cpp(KITS / 'NuwaFlashProbe.cpp', OUT / 'NuwaFlashProbe.o', ('-I', str(KITS)))
-compile_cpp(KITS / 'NuwaNfcProbe.cpp', OUT / 'NuwaNfcProbe.o', ('-I', str(KITS)))
 gpu_includes = tuple(
     x for d in (
         'kits/sheng',
@@ -508,26 +462,15 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
 # (PAS authentication, QMP load_state, RPMh rails) and serves GLINK; ShengBattery publishes the
 # IOPMPowerSource from the battery manager's properties; ShengBattmgr codes the messages and
 # ShengChargeAuth the charger handshake. BatteryProbe starts the battery when the DSP runs (adsp=2).
-QSH_SENSORS = DEVICE / 'drivers/QcomQshSensors'
-require((QSH_SENSORS / 'SensorsPack.c').is_file() and (QSH_SENSORS / 'SensorsRpc.c').is_file(),
-        'QcomQshSensors sources (drivers/QcomQshSensors)')
-adsp_cpp = ('AdspProbe', 'BatteryProbe', 'ShengBattery', 'NuwaSensorsFastRpc')
+adsp_cpp = ('AdspProbe', 'BatteryProbe', 'ShengBattery')
 adsp_c = ('AdspFirmware', 'FatVolume', 'QcomMdt', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p',
-          'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr', 'ShengChargeAuth',
-          'NuwaSensorsProto', 'NuwaSensorsCore', 'NuwaSensorsCompass', 'NuwaSensorsHid', 'NuwaSensorsPack',
-          'NuwaSensorsRpc')
+          'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr', 'ShengChargeAuth')
 for stem in adsp_cpp:
-    # NuwaSensorsFastRpc.cpp (S1.2, default off): FastRPC file-service glue over the shared fastrpcglink-apps-dsp
-    # channel; it includes the vendored drivers/QcomQshSensors headers.
-    extra = ('-I', str(QSH_SENSORS)) if stem == 'NuwaSensorsFastRpc' else ()
-    compile_cpp(KITS / (stem + '.cpp'), OUT / (stem + '.o'), extra)
+    compile_cpp(KITS / (stem + '.cpp'), OUT / (stem + '.o'))
 for stem in adsp_c:
     compile_c(KITS / (stem + '.c'), OUT / (stem + '.o'),
               'bsd/DEVELOPMENT/kern_exec.o.json' if stem == 'AdspFirmware' else 'osfmk/DEVELOPMENT/startup.o.json')
-# UniXNU/QcomQshSensors @ c6d6e7a: portable SSCPACK1 pack parser + FastRPC reverse file service (S1.1/S1.2).
-for stem in ('SensorsPack', 'SensorsRpc'):
-    compile_c(QSH_SENSORS / (stem + '.c'), OUT / (stem + '.o'), extra=('-I', str(QSH_SENSORS)))
-adsp_objects = [OUT / (stem + '.o') for stem in adsp_cpp + adsp_c] + [OUT / 'SensorsPack.o', OUT / 'SensorsRpc.o']
+adsp_objects = [OUT / (stem + '.o') for stem in adsp_cpp + adsp_c]
 # ShengBattery's class is registered by BatteryProbe once the classes this file defines can be loaded:
 # the initializer leaves __mod_init_func and is called by name (as the sheng build does).
 battery_late = OUT / 'ShengBattery.late.o'
@@ -542,7 +485,6 @@ for stem, extra in (
     ('BacklightProbe', ('-I', str(KITS))),
     ('ShengSleep', ('-I', str(KITS))),
     ('WifiProbe', ('-I', str(KITS), '-I', str(WIFI / 'include'))),
-    ('WifiAwdl', ('-I', str(KITS), '-I', str(WIFI / 'include'))),
     ('AudioProbe', ('-I', str(KITS), '-DNUWA_AUDIO_CS35L41=1')),
 ):
     compile_cpp(KITS / (stem + '.cpp'), OUT / (stem + '.o'), extra)
@@ -558,17 +500,9 @@ for stem, extra in (
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol=__GLOBAL__sub_I_{stem}.cpp',
          OUT / (stem + '.o'), late_obj])
     hw_objects.append(late_obj)
-for stem in ('GeniI2c', 'MhiBoot', 'ShengGpr', 'ShengAudioReach', 'NuwaCs35l41', 'ShengScm'):
-    # ShengScm.c: the board's yielding-SCM lock shared by AdspProbe/GpuPowerProbe/VideoProbe (ShengScm.h).
+for stem in ('GeniI2c', 'MhiBoot', 'ShengGpr', 'ShengAudioReach', 'NuwaCs35l41'):
     compile_c(KITS / (stem + '.c'), OUT / (stem + '.o'))
     hw_objects.append(OUT / (stem + '.o'))
-# IR blaster: the ported GENI SPI master (drivers/QcomGeniSpi, UniXNU/QcomGeniSpi eac47ba) and the nuwa board probe.
-GENI_SPI = DEVICE / 'drivers/QcomGeniSpi'
-require((GENI_SPI / 'GeniSpi.c').is_file(), 'QcomGeniSpi module directory (drivers/QcomGeniSpi)')
-compile_c(GENI_SPI / 'GeniSpi.c', OUT / 'GeniSpi.o', extra=('-I', str(GENI_SPI)))
-compile_cpp(KITS / 'NuwaIrProbe.cpp', OUT / 'NuwaIrProbe.o',
-            ('-I', str(KITS), '-I', str(GENI_SPI)))
-hw_objects += [OUT / 'GeniSpi.o', OUT / 'NuwaIrProbe.o']
 wifi_objects = [
     Path(line.split(' ', 1)[1])
     for line in run(['python3', ROOT / 'scripts/build-ath12k-wifi.py', WIFI, OUT / 'ath12k-wifi'], text=True).splitlines()
@@ -627,8 +561,7 @@ if BUILD == '22G100':
         video_objects.append(OUT / (stem + '.o'))
     iris_flags = ('-Os', '-I', str(KITS), '-I', str(iris / 'include'), '-I', str(iris / 'kernel'),
                   '-I', str(iris / 'shim'), '-I', str(iris / 'deps/linux/drivers/media/platform/qcom/iris'),
-                  '-I', str(plat), '-I', str(ROOT / 'kits/ArmSmmu4K'),
-                  '-DQCOM_IRIS_ENABLE_ENCODER=1', '-DQCOM_IRIS_HEAP_TABLES=1')
+                  '-I', str(plat), '-I', str(ROOT / 'kits/ArmSmmu4K'))
     for src in (KITS / 'VideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp', iris / 'kernel/IrisMedia.cpp',
                 iris / 'kernel/VtHost.cpp', iris / 'kernel/VtParavirt.cpp'):
         compile_cpp(src, OUT / (src.stem + '.o'), iris_flags)
@@ -653,30 +586,11 @@ if BUILD == '22G100':
     video_sources += [KITS / 'NuwaCameraProbe.cpp', KITS / 'NuwaCameraService.cpp',
                       ROOT / 'scripts/build-camera-hal.py', ROOT / 'scripts/sanitize-camera-d64.py',
                       DEVICE / 'camera/NuwaIspCapture.m', DEVICE / 'camera/NuwaCameraFill.h',
-                      DEVICE / 'camera/NuwaCameraPattern.h', DEVICE / 'camera/NuwaCameraTiming.h',
-                      DEVICE / 'camera/NuwaCameraLive.h',
-                      DEVICE / 'package/NuwaVcpCfgReady.h',
                       DEVICE / 'camera/vcp_hevc.cfg']
-
-    # Camera Phase 2B (iOS 18.6.2 22G100 / D64AP): SM8550 QcomCamera pure-kernel
-    # CAMSS core (nuwa default 4-stream / sheng reference) + Darwin IOKit bridge.
-    qcam = DEVICE / 'drivers/QcomCamera'
-    qcam_out = OUT / 'qcom-camera'
-    qcam_objects = [Path(line.split(' ', 1)[1]) for line in run([
-        sys.executable, ROOT / 'scripts/build-qcom-camera.py', qcam, qcam_out, '--tree', ROOT],
-        text=True, timeout=3600).splitlines() if line.startswith('OBJ ')]
-    require(len(qcam_objects) >= 10, 'QcomCamera core object set')
-    compile_cpp(qcam / 'kernel/QcomCameraDarwin.cpp', OUT / 'QcomCameraDarwin.o',
-                ('-Os', '-I', str(qcam / 'include'), '-I', str(qcam / 'kernel')))
-    video_objects += qcam_objects + [OUT / 'QcomCameraDarwin.o']
-    video_sources += [ROOT / 'scripts/build-qcom-camera.py',
-                      qcam / 'kernel/QcomCameraDarwin.cpp', qcam / 'kernel/QcomCameraDarwin.h']
-    for qdir in ('include', 'src'):
-        video_sources += sorted((qcam / qdir).glob('*.h'))
-    video_sources += sorted((qcam / 'src').glob('*.c'))
 
 compile_cpp(KITS / 'NuwaStage1Stubs.cpp', OUT / 'NuwaStage1Stubs.o', stub_flags)
 
+hid_abi = json.loads(abi_fixture('hid-device').read_text())
 hid_slots = [(int(t, 16), int(d, 16)) for t, d in hid_abi['slots']]
 hid_pure = {i for i, (t, _) in enumerate(hid_slots) if t == PURE_TARGET}
 hid_raw = (OUT / 'NativeHidInput.o').read_bytes()
@@ -692,19 +606,6 @@ for vt_name in vtables:
         if entry and '11IOHIDDevice' in entry[0]:
             require(slot_of.setdefault(entry[0], i) == i, f'{entry[0]}: consistent slot')
 for name in sorted({n for n, _, k in hid_found if k == 1 and '11IOHIDDevice' in n} - set(hid_bindings)):
-    if name in slot_of:
-        slot = slot_of[name]
-    else:
-        matches = by_diversity.get(discriminator(name[1:]), [])
-        require(len(matches) == 1, f'{name}: unique IOHIDDevice slot for discriminator')
-        slot = matches[0]
-    require(slot not in hid_pure, f'{name}: concrete original slot')
-    hid_bindings[name] = hid_slots[slot][0] + slide
-
-# NuwaSensorHid overrides newUserClient (the orientation 'ashd' user client) and may reference IOHIDDevice
-# methods NativeHidInput does not; bind any additional concrete slots before the archive symbol check.
-nuwa_hid_found = object_symbols((OUT / 'NuwaSensorHid.o').read_bytes())
-for name in sorted({n for n, _, k in nuwa_hid_found if k == 1 and '11IOHIDDevice' in n} - set(hid_bindings)):
     if name in slot_of:
         slot = slot_of[name]
     else:
@@ -734,26 +635,9 @@ for name, va in sorted(hid_bindings.items()):
 (OUT / 'hid-addresses.S').write_text(hid_addresses)
 for stem in ('hid-bindings', 'hid-addresses'):
     run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / f'{stem}.S', '-o', OUT / f'{stem}.o'])
-hid_event_objects = []
-if hid_event:
-    ev_text, ev_addresses = '.text\n.p2align 2\n', ''
-    for name, va in sorted(ev_bindings.items()):
-        ev_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
-        ev_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
-    (OUT / 'hid-event-bindings.S').write_text(ev_text)
-    (OUT / 'hid-event-addresses.S').write_text(ev_addresses)
-    for stem in ('hid-event-bindings', 'hid-event-addresses'):
-        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / f'{stem}.S', '-o', OUT / f'{stem}.o'])
-    ev_defined = {n for n, _, k in object_symbols((OUT / 'hid-event-bindings.o').read_bytes()) if k == 0xf}
-    require(set(ev_bindings) <= ev_defined,
-            'hid-event trampolines define Mach-O symbols: ' + ', '.join(sorted(set(ev_bindings) - ev_defined)))
-    hid_event_objects = [OUT / 'hid-event-bindings.o', OUT / 'hid-event-addresses.o']
 hid_late = OUT / 'NativeHidInput.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeHidInput.cpp',
      OUT / 'NativeHidInput.o', hid_late])
-nuwa_sensor_hid_late = OUT / 'NuwaSensorHid.late.o'
-run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NuwaSensorHid.cpp',
-     OUT / 'NuwaSensorHid.o', nuwa_sensor_hid_late])
 
 # USB device & host mode: native SM8550 subclasses of AppleUSBXDCI & AppleUSBXHCI (USB 2.0 high-speed on nuwa).
 compile_c(ROOT / 'kits/Sm8550Platform/Sm8550Gcc.c', OUT / 'Sm8550Gcc.o',
@@ -946,25 +830,18 @@ archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o',
      OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', gop_late,
      OUT / 'KeyStoreProbe.o', keyevents_late,
-     hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', *hid_event_objects, OUT / 'HidInputProbe.o',
-     nuwa_sensor_hid_late, OUT / 'NuwaSensorsProbe.o',
+     hid_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o',
      OUT / 'ButtonProbe.o', OUT / 'NuwaFtm5Touch.o', OUT / 'CpuFreqProbe.o',
-     OUT / 'ThermalProbe.o', OUT / 'NuwaPanelProbe.o', OUT / 'NuwaHapticsProbe.o', OUT / 'NuwaFlashProbe.o', OUT / 'NuwaNfcProbe.o', *rtc_objects, OUT / 'GpuPowerProbe.o', OUT / 'NuwaStage1Stubs.o', *adsp_objects, *hw_objects, *video_objects, *usb_objects])
+     OUT / 'ThermalProbe.o', OUT / 'NuwaPanelProbe.o', OUT / 'NuwaHapticsProbe.o', OUT / 'NuwaFlashProbe.o', *rtc_objects, OUT / 'GpuPowerProbe.o', OUT / 'NuwaStage1Stubs.o', *adsp_objects, *hw_objects, *video_objects, *usb_objects])
 
 if BUILD == '22G100':
     symbols = run(['xcrun', 'nm', '-gU', archive], text=True).splitlines()
-    required = ['_sheng_bluetooth_probe', '_qbt_boot', '_qbt_transport_init', '_qbt_geni_prepare',
-                '_sm8550_geni_uart14_source', '_sm8550_gcc_update32', '_sm8550_qup_dma_attach',
-                '_sheng_video_probe', '_qcom_iris_video_publish', '_vt_paravirt_attach',
-                '_nuwa_camera_probe', '_nuwa_camera_service_start', '_nuwa_flash_probe', '_nuwa_ir_probe', '_nuwa_nfc_probe',
-                '_nuwa_sensors_rpc_start', '_nuwa_fastrpc_channel', '_nuwa_fastrpc_send', '_nuwa_fastrpc_set_rx',
-                '_nuwa_fastrpc_set_state', '_nuwa_fastrpc_up']
-    if hid_event:
-        required += ['_nuwa_event_ambient_light', '_nuwa_event_proximity', '_nuwa_hid_driver_set_properties',
-                     '_nuwa_hid_driver_dispatch_event', '_nuwa_hid_driver_copy_event']
-    for symbol in required:
+    for symbol in ('_sheng_bluetooth_probe', '_qbt_boot', '_qbt_transport_init', '_qbt_geni_prepare',
+                   '_sm8550_geni_uart14_source', '_sm8550_gcc_update32', '_sm8550_qup_dma_attach',
+                   '_sheng_video_probe', '_qcom_iris_video_publish', '_vt_paravirt_attach',
+                   '_nuwa_camera_probe', '_nuwa_camera_service_start', '_nuwa_flash_probe'):
         require(sum(line.split()[-2:] == ['T', symbol] for line in symbols) == 1,
-                f'missing or duplicate archive definition: {symbol}')
+                f'missing or duplicate Bluetooth archive definition: {symbol}')
 
 sources = [
     *bt_sources,
@@ -978,8 +855,6 @@ sources = [
     ROOT / 'drivers/GopFramebuffer/NativeScanReturn.h',
     ROOT / 'drivers/GopFramebuffer/NativeSnapshotPin.h',
     ROOT / 'drivers/GopFramebuffer/NativeTimedPresent.h',
-    ROOT / 'drivers/GopFramebuffer/NativeDpuBackend.h',
-    ROOT / 'drivers/GopFramebuffer/NativeDpuGeometry.h',
     KITS / 'LegacyDisplayProbe.cpp',
     ABI_PATH,
     KITS / 'KeyStoreProbe.cpp',
@@ -987,35 +862,9 @@ sources = [
     abi_fixture('hid-device'),
     DEVICE / 'drivers/ShengHidInput/NativeHidInput.cpp',
     KITS / 'HidInputProbe.cpp',
-    KITS / 'NuwaSensorHid.cpp',
-    KITS / 'NuwaSensorHid.h',
-    KITS / 'NuwaSensorsProbe.cpp',
-    KITS / 'NuwaSensorsProbe.h',
-    KITS / 'NuwaSensorsRing.h',
-    KITS / 'NuwaSensorsProto.c',
-    KITS / 'NuwaSensorsProto.h',
-    KITS / 'NuwaSensorsCore.c',
-    KITS / 'NuwaSensorsCore.h',
-    KITS / 'NuwaSensorsCompass.c',
-    KITS / 'NuwaSensorsCompass.h',
-    KITS / 'NuwaSensorsHid.c',
-    KITS / 'NuwaSensorsHid.h',
-    KITS / 'NuwaSensorsPack.c',
-    KITS / 'NuwaSensorsPack.h',
-    KITS / 'NuwaSensorsRpc.c',
-    KITS / 'NuwaSensorsRpc.h',
-    KITS / 'NuwaSensorsFastRpc.cpp',
-    QSH_SENSORS / 'SensorsPack.c',
-    QSH_SENSORS / 'SensorsPack.h',
-    QSH_SENSORS / 'SensorsRpc.c',
-    QSH_SENSORS / 'SensorsRpc.h',
-    QSH_SENSORS / 'SensorsText.h',
-    QSH_SENSORS / 'LICENSE',
-    QSH_SENSORS / 'README.md',
     KITS / 'ButtonProbe.cpp',
     KITS / 'NuwaFtm5Touch.cpp',
     KITS / 'NuwaFtm5Core.h',
-    KITS / 'NuwaTapToWakeCore.h',
     KITS / 'AppsSmmuLock.h',
     KITS / 'CpuFreqProbe.cpp',
     KITS / 'CpuFreqSnapshot.h',
@@ -1030,8 +879,6 @@ sources = [
     KITS / 'NuwaHapticsCore.h',
     KITS / 'NuwaFlashProbe.cpp',
     KITS / 'NuwaFlashCore.h',
-    KITS / 'NuwaNfcProbe.cpp',
-    KITS / 'NuwaNfcCore.h',
     *rtc_sources,
     KITS / 'GpuPowerProbe.cpp',
     KITS / 'GpuPowerBoard.h',
@@ -1045,7 +892,6 @@ sources = [
     KITS / 'ShengChargeAuth.c',
     KITS / 'ShengChargeAuth.h',
     KITS / 'NuwaUsbHotplugCore.h',
-    KITS / 'NuwaUsbRetimerCore.h',
     KITS / 'FatVolume.c',
     KITS / 'QcomMdt.c',
     KITS / 'QcomQrtr.c',
@@ -1056,18 +902,12 @@ sources = [
     KITS / 'QcomQmp.c',
     KITS / 'QcomRpmh.c',
     KITS / 'BootResetCore.h',
-    KITS / 'ShengScm.c',
-    KITS / 'ShengScm.h',
     KITS / 'ShengSleep.cpp',
     KITS / 'ShengSleep.h',
     KITS / 'BacklightProbe.cpp',
     KITS / 'AppleARMBacklight.cpp',
     KITS / 'LidClamshell.h',
     KITS / 'WifiProbe.cpp',
-    KITS / 'WifiAwdl.cpp',
-    KITS / 'WifiAwdl.h',
-    KITS / 'WifiAwdlCore.h',
-    KITS / 'WifiAwdlIoucRing.h',
     KITS / 'WifiNet.cpp',
     KITS / 'WifiPcieTables.h',
     KITS / 'WifiScan.h',
@@ -1078,15 +918,6 @@ sources = [
     KITS / 'MhiBoot.c',
     KITS / 'MhiBoot.h',
     KITS / 'AudioProbe.cpp',
-    KITS / 'NuwaAudioDsp.h',
-    KITS / 'NuwaCs35l41.h',
-    KITS / 'NuwaMicRoute.h',
-    KITS / 'NuwaWcd938xMic.h',
-    KITS / 'NuwaAmpRoute.h',
-    KITS / 'NuwaHeadsetCore.h',
-    KITS / 'tests/nuwa_mic_route_host.c',
-    KITS / 'tests/nuwa_amp_route_host.c',
-    KITS / 'tests/nuwa_headset_host.c',
     KITS / 'AudioI2cDiag.h',
     KITS / 'NuwaAudioI2cClock.h',
     KITS / 'NuwaAudioRetry.h',
@@ -1101,10 +932,6 @@ sources = [
     KITS / 'NuwaCs35l41.c',
     KITS / 'GeniI2c.c',
     KITS / 'GeniI2c.h',
-    KITS / 'NuwaIrProbe.cpp',
-    KITS / 'NuwaIrCore.h',
-    DEVICE / 'drivers/QcomGeniSpi/GeniSpi.c',
-    DEVICE / 'drivers/QcomGeniSpi/GeniSpi.h',
     USB / 'QcomDwc3.cpp',
     USB / 'QcomDwc3Pm.h',
     USB / 'QcomEusb2Phy.h',
@@ -1113,8 +940,6 @@ sources = [
     KITS / 'UsbProbe.cpp',
     ROOT / 'kits/Sm8550Platform/Sm8550Gcc.c',
 ]
-if hid_event:
-    sources.append(hid_event_path)
 
 
 def source_name(path):
@@ -1124,7 +949,7 @@ def source_name(path):
         return str(path)
 
 
-report = dict(
+(OUT / 'build-report.json').write_text(json.dumps(dict(
     source_sha256={source_name(p): sha(p) for p in sources},
     generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'],
@@ -1136,9 +961,5 @@ report = dict(
     inherited_native_entries=native,
     original_bindings='fixed-collection-addresses',
     original_instructions_modified=False,
-)
-if hid_event:
-    report['hid_event_bindings'] = {n: hex(v) for n, v in sorted(ev_bindings.items())}
-    report['hid_event_driver_slots'] = ev_slot_count
-(OUT / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n')
+), indent=2) + '\n')
 print(f'Built Stage 1 nuwa legacy display + HID archive: {archive} ({len(owned)} owned, {len(native)} native, {len(bindings)} bindings)')

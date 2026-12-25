@@ -23,8 +23,6 @@
 #include <string.h>
 #include <time.h>
 
-#include "NuwaVcpCfgReady.h"
-
 extern "C" CFTypeRef MGCopyAnswer(CFStringRef key);
 
 enum : unsigned {
@@ -595,8 +593,6 @@ static void fuxi_log_absinthe_result(const char *route, NSData *input, NSData *s
 }
 
 static void fuxi_aa_signer_sig_for_data(id self, SEL _cmd, NSData *data, void (^completion)(NSData *sig, NSError *err)) {
-    (void)self;
-    (void)_cmd;
     NSData *copy = [data copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         BOOL relay = fuxi_absinthe_relay_reachable();
@@ -606,9 +602,18 @@ static void fuxi_aa_signer_sig_for_data(id self, SEL _cmd, NSData *data, void (^
             if (completion) completion(sig, nil);
             return;
         }
-        /* Never fall back to Apple's on-device AAAbsintheSigner: without SEP it
-         * returns poison -4403 / AAAbsintheError=-42184 (sigLen=0). Return nil
-         * cleanly (relay unavailable/failed) so callers omit X-MMe-Nas-E. */
+        /* No configured relay (or relay failure): use Apple's own on-device
+         * AAAbsintheSigner implementation instead of returning nil and forcing
+         * the caller to omit the attestation header. */
+        if (gOrigAaSigner) {
+            os_log_error(gLog, "FuxiAppleID: AAAbsintheSigner NATIVE fallback (relay=%d)", relay ? 1 : 0);
+            ((void (*)(id, SEL, NSData *, void (^)(NSData *, NSError *)))gOrigAaSigner)(
+                self, _cmd, copy, ^(NSData *nativeSig, NSError *nativeErr) {
+                    fuxi_log_absinthe_result("NATIVE", copy, nativeSig, nativeErr);
+                    if (completion) completion(nativeSig, nativeErr);
+                });
+            return;
+        }
         fuxi_log_absinthe_result(relay ? "RELAY" : "UNAVAILABLE", copy, sig, nil);
         if (completion) completion(sig, nil);
     });
@@ -700,7 +705,8 @@ static void fuxi_strip_baa_keys(NSMutableDictionary *dict) {
     for (id k in [dict.allKeys copy]) {
         if (![k isKindOfClass:NSString.class]) continue;
         NSString *lk = [(NSString *)k lowercaseString];
-        if ([lk hasPrefix:@"x-apple-baa"] || [lk isEqualToString:@"x-apple-i-device-type"]) {
+        if ([lk hasPrefix:@"x-apple-baa"] || [lk isEqualToString:@"x-apple-i-device-type"] ||
+            [lk isEqualToString:@"x-mme-nas-e"]) {
             [dict removeObjectForKey:k];
         }
     }
@@ -867,14 +873,6 @@ static void fuxi_aa_ctx_absinthe_hdrs(id self, SEL _cmd, id data, id flowID,
         orig(self, _cmd, data, flowID, completion);
         return;
     }
-    if (!fuxi_absinthe_relay_reachable()) {
-        os_log_error(gLog, "FuxiAppleID: AAURLSessionContext skip local Absinthe (relay unreachable; omit X-MMe-Nas-E)");
-        void (^cb)(NSDictionary *, NSError *) = [completion copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            cb(nil, nil);
-        });
-        return;
-    }
     void (^cb)(NSDictionary *, NSError *) = [completion copy];
     orig(self, _cmd, data, flowID, ^(NSDictionary *hdrsIn, NSError *err) {
         fuxi_aa_ctx_absinthe_finish(hdrsIn, err, cb);
@@ -890,14 +888,6 @@ static void fuxi_aa_ctx_absinthe_hdrs_ios18(id self, SEL _cmd, id data,
     }
     if (!completion) {
         orig(self, _cmd, data, completion);
-        return;
-    }
-    if (!fuxi_absinthe_relay_reachable()) {
-        os_log_error(gLog, "FuxiAppleID: AAURLSessionContext skip local Absinthe (relay unreachable; omit X-MMe-Nas-E)");
-        void (^cb)(NSDictionary *, NSError *) = [completion copy];
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            cb(nil, nil);
-        });
         return;
     }
     void (^cb)(NSDictionary *, NSError *) = [completion copy];
@@ -1562,8 +1552,8 @@ static void fuxi_ak_urlsess_req_or_hdrs(id self, SEL _cmd, NSURLSession *sess, N
 // ============================================================================
 // App Store Mescal / FairPlay SAP signing via on-device Unicorn x86_64 sapd (127.0.0.1:8099)
 // ============================================================================
-static IMP gOrigMescalPromise, gOrigMescalSync, gOrigMescalSessSign, gOrigMescalSessSignBag, gOrigMescalFpInit, gOrigMescalFpComplete, gOrigMescalFpSign;
-static BOOL gHookedMescalPromise, gHookedMescalSync, gHookedMescalSessSign, gHookedMescalSessSignBag, gHookedMescalFpInit, gHookedMescalFpComplete, gHookedMescalFpSign;
+static IMP gOrigMescalPromise, gOrigMescalSessSign, gOrigMescalSessSignBag, gOrigMescalFpInit, gOrigMescalFpComplete, gOrigMescalFpSign;
+static BOOL gHookedMescalPromise, gHookedMescalSessSign, gHookedMescalSessSignBag, gHookedMescalFpInit, gHookedMescalFpComplete, gHookedMescalFpSign;
 static IMP gOrigPatFetch;
 static BOOL gHookedPatFetch;
 static IMP gOrigAmsPromiseFinishErr;
@@ -1581,7 +1571,6 @@ static BOOL gHookedNsSessDataTaskAuth;
 static IMP gOrigKbSyncAcct, gOrigKbSyncLegacy, gOrigKbSyncSwift;
 static BOOL gHookedKbSyncAcct, gHookedKbSyncLegacy, gHookedKbSyncSwift;
 static void fuxi_sapd_log(NSString *msg);
-static int64_t fuxi_monotonic_ms(void);
 
 static id fuxi_ns_sess_data_task_auth(id self, SEL _cmd, NSURLRequest *req) {
     @try {
@@ -1846,64 +1835,42 @@ static BOOL fuxi_ams_promise_finish_err(id self, SEL _cmd, NSError *err) {
     return ((BOOL (*)(id, SEL, NSError *))gOrigAmsPromiseFinishErr)(self, _cmd, err);
 }
 
-static int64_t gSapdDeadUntilMs = 0;
-static int64_t gMescalRelayDeadUntilMs = 0;
-static uint32_t gMescalLogCnt = 0;
-
 static NSData *fuxi_sapd_sign(NSData *payload) {
-    if (!payload || payload.length == 0) return nil;
-    int64_t nowMs = fuxi_monotonic_ms();
-    int st1 = 0, err1 = 0, st2 = 0, err2 = 0, st3 = 0, err3 = 0;
-
-    /* 1. Try local on-device fuxi-sapd (127.0.0.1:8099/sign). */
-    if (nowMs >= __atomic_load_n(&gSapdDeadUntilMs, __ATOMIC_RELAXED)) {
-        NSData *sig = fuxi_http_request_raw("127.0.0.1", 8099, "POST", "/sign", payload, 500, 25, &st1, &err1);
-        if (st1 == 200 && sig.length > 0) {
-            __atomic_store_n(&gSapdDeadUntilMs, 0LL, __ATOMIC_RELAXED);
-            if (__atomic_fetch_add(&gMescalLogCnt, 1u, __ATOMIC_RELAXED) < 20u) {
-                os_log_error(gLog, "FuxiMescal[%s]: signed %lu B -> %lu B (src=sapd)",
-                             getprogname() ?: "?", (unsigned long)payload.length, (unsigned long)sig.length);
-            }
-            return sig;
-        }
-        __atomic_store_n(&gSapdDeadUntilMs, nowMs + 5000LL, __ATOMIC_RELAXED);
-    }
-
-    /* 2. Forward via unsandboxed on-device fuxi-anisetted (127.0.0.1:6969/mescal-sign -> sapd/relay). */
-    if (nowMs < __atomic_load_n(&gMescalRelayDeadUntilMs, __ATOMIC_RELAXED)) {
+    if (!payload) return nil;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return nil;
+    struct timeval tv = {20, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(8099);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        os_log(gLog, "FuxiMescal: sapd connect(127.0.0.1:8099) failed errno=%d", errno);
+        close(fd);
         return nil;
     }
-    NSData *sig = fuxi_http_request_raw("127.0.0.1", 6969, "POST", "/mescal-sign", payload, 2000, 25, &st2, &err2);
-    if (st2 == 200 && sig.length > 0) {
-        __atomic_store_n(&gMescalRelayDeadUntilMs, 0LL, __ATOMIC_RELAXED);
-        if (__atomic_fetch_add(&gMescalLogCnt, 1u, __ATOMIC_RELAXED) < 20u) {
-            os_log_error(gLog, "FuxiMescal[%s]: signed %lu B -> %lu B (src=anisetted)",
-                         getprogname() ?: "?", (unsigned long)payload.length, (unsigned long)sig.length);
-        }
-        return sig;
+    char hdr[256];
+    int hl = snprintf(hdr, sizeof(hdr),
+                      "POST /sign HTTP/1.1\r\nHost: 127.0.0.1:8099\r\nContent-Type: application/octet-stream\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
+                      (unsigned long)payload.length);
+    send(fd, hdr, (size_t)hl, 0);
+    if (payload.length > 0) send(fd, payload.bytes, payload.length, 0);
+    NSMutableData *resp = [NSMutableData data];
+    char buf[2048];
+    ssize_t n;
+    while ((n = recv(fd, buf, sizeof(buf), 0)) > 0) {
+        [resp appendBytes:buf length:(NSUInteger)n];
     }
-    if (st2 == 0 || st2 == 404) {
-        char host[64] = {0};
-        uint16_t port = 16969;
-        if (fuxi_load_absinthe_relay(host, sizeof(host), &port) && host[0] != '\0') {
-            sig = fuxi_http_request_raw(host, port, "POST", "/mescal-sign", payload, 2500, 15, &st3, &err3);
-            if (st3 == 200 && sig.length > 0) {
-                __atomic_store_n(&gMescalRelayDeadUntilMs, 0LL, __ATOMIC_RELAXED);
-                if (__atomic_fetch_add(&gMescalLogCnt, 1u, __ATOMIC_RELAXED) < 20u) {
-                    os_log_error(gLog, "FuxiMescal[%s]: signed %lu B -> %lu B (src=direct-relay)",
-                                 getprogname() ?: "?", (unsigned long)payload.length, (unsigned long)sig.length);
-                }
-                return sig;
-            }
-        }
-    }
-    __atomic_store_n(&gMescalRelayDeadUntilMs, nowMs + 5000LL, __ATOMIC_RELAXED);
-    if (__atomic_fetch_add(&gMescalLogCnt, 1u, __ATOMIC_RELAXED) < 20u) {
-        os_log_error(gLog, "FuxiMescal[%s]: sign failed (%lu B, sapd=%d/%d ani=%d/%d relay=%d/%d)",
-                     getprogname() ?: "?", (unsigned long)payload.length,
-                     st1, err1, st2, err2, st3, err3);
-    }
-    return nil;
+    close(fd);
+    NSData *sep = [@"\r\n\r\n" dataUsingEncoding:NSUTF8StringEncoding];
+    NSRange r = [resp rangeOfData:sep options:0 range:NSMakeRange(0, resp.length)];
+    if (r.location == NSNotFound) return nil;
+    NSString *statusLine = [[NSString alloc] initWithBytes:resp.bytes length:MIN((NSUInteger)32, r.location) encoding:NSUTF8StringEncoding];
+    if (![statusLine containsString:@"200"]) return nil;
+    NSData *sig = [resp subdataWithRange:NSMakeRange(NSMaxRange(r), resp.length - NSMaxRange(r))];
+    return sig.length > 0 ? sig : nil;
 }
 
 static id fuxi_mescal_promise(id self, SEL _cmd, id data, NSInteger type, id bag) {
@@ -1917,15 +1884,6 @@ static id fuxi_mescal_promise(id self, SEL _cmd, id data, NSInteger type, id bag
     }
     os_log(gLog, "FuxiAppleID: AMSMescal signaturePromiseFromData fallback (sapd nil)");
     return ((id (*)(id, SEL, id, NSInteger, id))gOrigMescalPromise)(self, _cmd, data, type, bag);
-}
-
-static id fuxi_mescal_sync(id self, SEL _cmd, id data, NSInteger type, id bag, NSError **err) {
-    NSData *sig = [data isKindOfClass:NSData.class] ? fuxi_sapd_sign((NSData *)data) : nil;
-    if (sig.length > 0) {
-        if (err) *err = nil;
-        return sig;
-    }
-    return gOrigMescalSync ? ((id (*)(id, SEL, id, NSInteger, id, NSError **))gOrigMescalSync)(self, _cmd, data, type, bag, err) : nil;
 }
 
 static id fuxi_mescal_sess_sign(id self, SEL _cmd, id data, id bag, NSError **err) {
@@ -2241,26 +2199,14 @@ static void fuxi_teach_account_promise(void) {
 }
 
 static id fuxi_store_acct_for_media(id self, SEL _cmd, id mediaType, BOOL updateSf) {
-    // amsaccountsd re-enters this swizzle from ams_localiTunesAccount and the original IMP.
-    // Unguarded recursion walks off the stack (SIGBUS). The thread-local depth returns to
-    // the original IMP on re-entry and only the outermost call runs the local-account fast path.
-    static __thread int fuxi_acct_media_depth = 0;
-    if (fuxi_acct_media_depth) {
-        return gOrigAcctForMedia ? ((id (*)(id, SEL, id, BOOL))gOrigAcctForMedia)(self, _cmd, mediaType, updateSf) : nil;
-    }
-    fuxi_acct_media_depth = 1;
     fuxi_teach_account_promise();
     SEL localSel = sel_registerName("ams_localiTunesAccount");
     id local = [self respondsToSelector:localSel] ? ((id (*)(id, SEL))objc_msgSend)(self, localSel) : nil;
     Class promiseCls = objc_getClass("AMSPromise");
-    id result = nil;
     if (local && promiseCls) {
-        result = ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), local);
-    } else {
-        result = gOrigAcctForMedia ? ((id (*)(id, SEL, id, BOOL))gOrigAcctForMedia)(self, _cmd, mediaType, updateSf) : nil;
+        return ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), local);
     }
-    fuxi_acct_media_depth = 0;
-    return result;
+    return gOrigAcctForMedia ? ((id (*)(id, SEL, id, BOOL))gOrigAcctForMedia)(self, _cmd, mediaType, updateSf) : nil;
 }
 
 static id fuxi_store_update_sf(id self, SEL _cmd, id account) {
@@ -2662,7 +2608,6 @@ static void fuxi_install_hooks(void) {
         if (mescal) {
             Class meta = object_getClass(mescal);
             fuxi_swizzle(meta, "signaturePromiseFromData:type:bag:", (IMP)fuxi_mescal_promise, &gOrigMescalPromise, &gHookedMescalPromise, "+[AMSMescal signaturePromiseFromData:type:bag:]");
-            fuxi_swizzle(meta, "signatureFromData:type:bag:error:", (IMP)fuxi_mescal_sync, &gOrigMescalSync, &gHookedMescalSync, "+[AMSMescal signatureFromData:type:bag:error:]");
         }
         Class msess = objc_getClass("AMSMescalSession");
         fuxi_swizzle(msess, "signData:bag:error:", (IMP)fuxi_mescal_sess_sign, &gOrigMescalSessSign, &gHookedMescalSessSign, "-[AMSMescalSession signData:bag:error:]");
@@ -2853,15 +2798,14 @@ static void fuxi_install_akd_aps_hook(void) {
 
 #define FUXI_VCP_HEVC_CFG_PATH "/System/Library/MediaCapture/vcp_hevc.cfg"
 
-static bool fuxi_vcp_access_probe(const char *path) {
-    return access(path, R_OK) == 0;
-}
-
-/* Never latches absence: if the bindfs camera mount/file appears after first access(),
- * later registration probes retry instead of staying on slow VCPHEVC defaults forever. */
 static bool fuxi_vcp_cfg_ready(void) {
     static int sReady = 0;
-    return nuwa_vcp_cfg_ready_poll(&sReady, fuxi_vcp_access_probe, FUXI_VCP_HEVC_CFG_PATH);
+    int st = __atomic_load_n(&sReady, __ATOMIC_ACQUIRE);
+    if (st == 0) {
+        st = (access(FUXI_VCP_HEVC_CFG_PATH, R_OK) == 0) ? 1 : -1;
+        __atomic_store_n(&sReady, st, __ATOMIC_RELEASE);
+    }
+    return st > 0;
 }
 
 static bool fuxi_is_vcp_domain(CFStringRef ident) {
@@ -2914,50 +2858,12 @@ static bool fuxi_prefs_source_is_vcp(id src) {
     return fuxi_is_vcp_domain(domain);
 }
 
-static void fuxi_install_vcphevc_config_hooks(void);
-static void fuxi_register_vcphevc_encoder(void);
-static int gFuxiVcpEncoderRegistered = 0;
-static int gFuxiVcpRegisterBusy = 0;
-static int gFuxiVcpRetryScheduled = 0;
-static int gFuxiVcpHooksInstalled = 0;
-static int gFuxiVcpInstallLogged = 0;
-static os_unfair_lock gFuxiVcpInstallLock = OS_UNFAIR_LOCK_INIT;
-
-/* Locked CFPrefs callbacks and dyld image-added callbacks must never swizzle,
- * dlopen or VTRegister inline. Mark work pending and hand it to a serial
- * dispatch queue so all swizzles/registration run outside CFPrefs/dyld locks. */
-static dispatch_queue_t fuxi_vcp_retry_queue(void) {
-    static dispatch_once_t once;
-    static dispatch_queue_t q;
-    dispatch_once(&once, ^{
-        q = dispatch_queue_create("org.unixnu.fuxi.vcp-retry", DISPATCH_QUEUE_SERIAL);
-    });
-    return q;
-}
-
-static void fuxi_vcp_schedule_retry(void) {
-    if (__atomic_load_n(&gFuxiVcpHooksInstalled, __ATOMIC_ACQUIRE) > 0 &&
-        __atomic_load_n(&gFuxiVcpEncoderRegistered, __ATOMIC_ACQUIRE) > 0) {
-        return;
-    }
-    if (__atomic_exchange_n(&gFuxiVcpRetryScheduled, 1, __ATOMIC_ACQ_REL) != 0) return;
-    dispatch_async(fuxi_vcp_retry_queue(), ^{
-        fuxi_install_vcphevc_config_hooks();
-        fuxi_register_vcphevc_encoder();
-        __atomic_store_n(&gFuxiVcpRetryScheduled, 0, __ATOMIC_RELEASE);
-    });
-}
-
 static void fuxi_install_vcphevc_config_hooks(void) {
-    if (__atomic_load_n(&gFuxiVcpHooksInstalled, __ATOMIC_ACQUIRE) > 0) return;
-    os_unfair_lock_lock(&gFuxiVcpInstallLock);
-    if (__atomic_load_n(&gFuxiVcpHooksInstalled, __ATOMIC_ACQUIRE) > 0) {
-        os_unfair_lock_unlock(&gFuxiVcpInstallLock);
+    if (!fuxi_vcp_cfg_ready()) {
+        os_log_error(gLog, "FuxiAppleID: VCPHEVC config absent at %{public}s (using encoder defaults)", FUXI_VCP_HEVC_CFG_PATH);
         return;
     }
-    static int sSrcHooked[2][3];
-    static int sXprefsHooked[2];
-    static int sPartialLogged = 0;
+    unsigned hooked = 0;
     const char *srcClasses[] = { "CFPrefsPlistSource", "CFPrefsSearchListSource" };
     SEL copyDictSel = sel_registerName("alreadylocked_copyDictionary");
     SEL copyKeysSel = sel_registerName("alreadylocked_copyKeyList");
@@ -2968,13 +2874,12 @@ static void fuxi_install_vcphevc_config_hooks(void) {
         Class superCls = class_getSuperclass(cls);
 
         Method md = class_getInstanceMethod(cls, copyDictSel);
-        if (!sSrcHooked[i][0] && md && md != class_getInstanceMethod(superCls, copyDictSel)) {
+        if (md && md != class_getInstanceMethod(superCls, copyDictSel)) {
             typedef CFDictionaryRef (*FuxiCopyDictFn)(id, SEL);
             FuxiCopyDictFn orig = (FuxiCopyDictFn)method_getImplementation(md);
             const char *cname = srcClasses[i];
             IMP repl = imp_implementationWithBlock(^CFDictionaryRef(id obj) {
-                if (fuxi_prefs_source_is_vcp(obj) && fuxi_vcp_cfg_ready()) {
-                    fuxi_vcp_schedule_retry();
+                if (fuxi_prefs_source_is_vcp(obj)) {
                     CFDictionaryRef d = fuxi_vcp_prefs_dict();
                     if (d) {
                         fuxi_log_vcp_cfg_hit(cname);
@@ -2984,17 +2889,16 @@ static void fuxi_install_vcphevc_config_hooks(void) {
                 return orig(obj, copyDictSel);
             });
             method_setImplementation(md, repl);
-            sSrcHooked[i][0] = 1;
+            hooked++;
         }
 
         Method mk = class_getInstanceMethod(cls, copyKeysSel);
-        if (!sSrcHooked[i][1] && mk && mk != class_getInstanceMethod(superCls, copyKeysSel)) {
+        if (mk && mk != class_getInstanceMethod(superCls, copyKeysSel)) {
             typedef CFArrayRef (*FuxiCopyKeysFn)(id, SEL);
             FuxiCopyKeysFn orig = (FuxiCopyKeysFn)method_getImplementation(mk);
             const char *cname = srcClasses[i];
             IMP repl = imp_implementationWithBlock(^CFArrayRef(id obj) {
-                if (fuxi_prefs_source_is_vcp(obj) && fuxi_vcp_cfg_ready()) {
-                    fuxi_vcp_schedule_retry();
+                if (fuxi_prefs_source_is_vcp(obj)) {
                     CFArrayRef ks = fuxi_vcp_prefs_keys();
                     if (ks) {
                         fuxi_log_vcp_cfg_hit(cname);
@@ -3004,24 +2908,23 @@ static void fuxi_install_vcphevc_config_hooks(void) {
                 return orig(obj, copyKeysSel);
             });
             method_setImplementation(mk, repl);
-            sSrcHooked[i][1] = 1;
+            hooked++;
         }
 
         Method mv = class_getInstanceMethod(cls, copyValSel);
-        if (!sSrcHooked[i][2] && mv && mv != class_getInstanceMethod(superCls, copyValSel)) {
+        if (mv && mv != class_getInstanceMethod(superCls, copyValSel)) {
             typedef CFTypeRef (*FuxiCopyValFn)(id, SEL, CFStringRef);
             FuxiCopyValFn orig = (FuxiCopyValFn)method_getImplementation(mv);
             const char *cname = srcClasses[i];
             IMP repl = imp_implementationWithBlock(^CFTypeRef(id obj, CFStringRef key) {
-                if (fuxi_prefs_source_is_vcp(obj) && fuxi_is_vcp_config_key(key) && fuxi_vcp_cfg_ready()) {
-                    fuxi_vcp_schedule_retry();
+                if (fuxi_prefs_source_is_vcp(obj) && fuxi_is_vcp_config_key(key)) {
                     fuxi_log_vcp_cfg_hit(cname);
                     return CFRetain(CFSTR(FUXI_VCP_HEVC_CFG_PATH));
                 }
                 return orig(obj, copyValSel, key);
             });
             method_setImplementation(mv, repl);
-            sSrcHooked[i][2] = 1;
+            hooked++;
         }
     }
 
@@ -3029,72 +2932,43 @@ static void fuxi_install_vcphevc_config_hooks(void) {
     if (xprefs) {
         SEL appValSel = sel_registerName("copyAppValueForKey:identifier:container:configurationURL:");
         Method ma = class_getInstanceMethod(xprefs, appValSel);
-        if (!sXprefsHooked[0] && ma) {
+        if (ma) {
             typedef CFTypeRef (*FuxiCopyAppValFn)(id, SEL, CFStringRef, CFStringRef, CFStringRef, CFURLRef);
             FuxiCopyAppValFn orig = (FuxiCopyAppValFn)method_getImplementation(ma);
             IMP repl = imp_implementationWithBlock(^CFTypeRef(id obj, CFStringRef key, CFStringRef ident,
                                                               CFStringRef container, CFURLRef cfgURL) {
-                if (fuxi_is_vcp_domain(ident) && fuxi_is_vcp_config_key(key) && fuxi_vcp_cfg_ready()) {
-                    fuxi_vcp_schedule_retry();
+                if (fuxi_is_vcp_domain(ident) && fuxi_is_vcp_config_key(key)) {
                     fuxi_log_vcp_cfg_hit("_CFXPreferences.copyAppValue");
                     return CFRetain(CFSTR(FUXI_VCP_HEVC_CFG_PATH));
                 }
                 return orig(obj, appValSel, key, ident, container, cfgURL);
             });
             method_setImplementation(ma, repl);
-            sXprefsHooked[0] = 1;
+            hooked++;
         }
 
         SEL valSel = sel_registerName("copyValueForKey:identifier:user:host:container:");
         Method mv = class_getInstanceMethod(xprefs, valSel);
-        if (!sXprefsHooked[1] && mv) {
+        if (mv) {
             typedef CFTypeRef (*FuxiCopyValFullFn)(id, SEL, CFStringRef, CFStringRef, CFStringRef, CFStringRef, CFStringRef);
             FuxiCopyValFullFn orig = (FuxiCopyValFullFn)method_getImplementation(mv);
             IMP repl = imp_implementationWithBlock(^CFTypeRef(id obj, CFStringRef key, CFStringRef ident,
                                                               CFStringRef user, CFStringRef host, CFStringRef container) {
-                if (fuxi_is_vcp_domain(ident) && fuxi_is_vcp_config_key(key) && fuxi_vcp_cfg_ready()) {
-                    fuxi_vcp_schedule_retry();
+                if (fuxi_is_vcp_domain(ident) && fuxi_is_vcp_config_key(key)) {
                     fuxi_log_vcp_cfg_hit("_CFXPreferences.copyValue");
                     return CFRetain(CFSTR(FUXI_VCP_HEVC_CFG_PATH));
                 }
                 return orig(obj, valSel, key, ident, user, host, container);
             });
             method_setImplementation(mv, repl);
-            sXprefsHooked[1] = 1;
+            hooked++;
         }
     }
-
-    const unsigned hooked = (unsigned)(sSrcHooked[0][0] + sSrcHooked[0][1] + sSrcHooked[0][2] +
-                                       sSrcHooked[1][0] + sSrcHooked[1][1] + sSrcHooked[1][2] +
-                                       sXprefsHooked[0] + sXprefsHooked[1]);
-    enum { kFuxiVcpExpectedHooks = 8u }; /* 2 CFPrefsSource classes * 3 + _CFXPreferences * 2 */
-    if (!nuwa_vcp_hooks_latch_if_complete(&gFuxiVcpHooksInstalled, hooked, kFuxiVcpExpectedHooks)) {
-        if (__atomic_exchange_n(&sPartialLogged, 1, __ATOMIC_RELAXED) == 0) {
-            os_log_error(gLog, "FuxiAppleID: VCPHEVC preference hooks partial (%u/%u; will retry in safe context)",
-                         hooked, (unsigned)kFuxiVcpExpectedHooks);
-        }
-        os_unfair_lock_unlock(&gFuxiVcpInstallLock);
-        return;
-    }
-    if (__atomic_exchange_n(&gFuxiVcpInstallLogged, 1, __ATOMIC_RELAXED) == 0) {
-        if (fuxi_vcp_cfg_ready()) {
-            os_log(gLog, "FuxiAppleID: VCPHEVC preference hooks installed (%u methods, cfg=%{public}s)", hooked, FUXI_VCP_HEVC_CFG_PATH);
-        } else {
-            os_log_error(gLog, "FuxiAppleID: VCPHEVC preference hooks installed early (%u methods); %{public}s absent (will serve once present)",
-                         hooked, FUXI_VCP_HEVC_CFG_PATH);
-        }
-    }
-    os_unfair_lock_unlock(&gFuxiVcpInstallLock);
+    os_log(gLog, "FuxiAppleID: VCPHEVC preference hooks installed (%u methods, cfg=%{public}s)", hooked, FUXI_VCP_HEVC_CFG_PATH);
 }
 
 static void fuxi_register_vcphevc_encoder(void) {
-    if (__atomic_load_n(&gFuxiVcpEncoderRegistered, __ATOMIC_ACQUIRE) > 0) return;
-    if (__atomic_exchange_n(&gFuxiVcpRegisterBusy, 1, __ATOMIC_ACQ_REL) != 0) return;
     fuxi_install_vcphevc_config_hooks();
-    if (__atomic_load_n(&gFuxiVcpEncoderRegistered, __ATOMIC_ACQUIRE) > 0) {
-        __atomic_store_n(&gFuxiVcpRegisterBusy, 0, __ATOMIC_RELEASE);
-        return;
-    }
     void *codec = dlopen("/System/Library/VideoCodecs/VCPHEVC.videocodec", RTLD_NOW | RTLD_LOCAL);
     void *vt = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL);
     void *create = codec ? dlsym(codec, "HEVCVideoEncoder_CreateInstance") : NULL;
@@ -3104,11 +2978,7 @@ static void fuxi_register_vcphevc_encoder(void) {
     CFStringRef *nameKey = vt ? (CFStringRef *)dlsym(vt, "kVTVideoEncoderList_EncoderName") : NULL;
     CFStringRef *hwKey = vt ? (CFStringRef *)dlsym(vt, "kVTVideoEncoderList_IsHardwareAccelerated") : NULL;
     if (!create || !regFn || !idKey || !nameKey || !hwKey || !*idKey || !*nameKey || !*hwKey) {
-        static int sUnavailableLogged = 0;
-        if (__atomic_exchange_n(&sUnavailableLogged, 1, __ATOMIC_RELAXED) == 0) {
-            os_log_error(gLog, "FuxiAppleID: VCPHEVC software HEVC encoder unavailable (codec=%p vt=%p)", codec, vt);
-        }
-        __atomic_store_n(&gFuxiVcpRegisterBusy, 0, __ATOMIC_RELEASE);
+        os_log_error(gLog, "FuxiAppleID: VCPHEVC software HEVC encoder unavailable (codec=%p vt=%p)", codec, vt);
         return;
     }
     const void *keys[] = { *idKey, *nameKey, *hwKey };
@@ -3120,21 +2990,8 @@ static void fuxi_register_vcphevc_encoder(void) {
     if (info) {
         int st = regFn(0x68766331u /* 'hvc1' */, info, create);
         CFRelease(info);
-        if (st == 0) __atomic_store_n(&gFuxiVcpEncoderRegistered, 1, __ATOMIC_RELEASE);
         os_log(gLog, "FuxiAppleID: registered VCPHEVC software HEVC encoder ('hvc1' status=%d)", st);
     }
-    __atomic_store_n(&gFuxiVcpRegisterBusy, 0, __ATOMIC_RELEASE);
-}
-
-/* Later safe-context retry point for videocodecd when vcp_hevc.cfg appears
- * after the constructor one-shot registration: dyld image loads and CFPrefs
- * VideoProcessing hooks only mark retry pending; swizzle/dlopen/VTRegister run
- * on the serial queue in fuxi_vcp_schedule_retry(), never inside CFPrefs/dyld
- * callbacks. */
-static void fuxi_vcp_image_added(const struct mach_header *mh, intptr_t slide) {
-    (void)mh;
-    (void)slide;
-    fuxi_vcp_schedule_retry();
 }
 
 __attribute__((constructor)) static void fuxi_appleid_init(void) {
@@ -3142,11 +2999,7 @@ __attribute__((constructor)) static void fuxi_appleid_init(void) {
     gLog = os_log_create("org.unixnu.fuxi.appleid", "compat");
     if (!prog) return;
     if (!strcmp(prog, "videocodecd")) {
-        (void)fuxi_vcp_retry_queue();
-        fuxi_vcp_cfg_ready();
         fuxi_register_vcphevc_encoder();
-        _dyld_register_func_for_add_image(fuxi_vcp_image_added);
-        fuxi_vcp_schedule_retry();
         return;
     }
     if (!strcmp(prog, "mobileactivationd")) {
@@ -3159,16 +3012,13 @@ __attribute__((constructor)) static void fuxi_appleid_init(void) {
     } else if (!strcmp(prog, "appstored") || !strcmp(prog, "itunesstored") ||
                !strcmp(prog, "amsaccountsd") || !strcmp(prog, "AppStore") ||
                !strcmp(prog, "jetpackassetd") || !strcmp(prog, "MobileStore") ||
-               !strcmp(prog, "Podcasts") || !strcmp(prog, "Music") ||
-               !strcmp(prog, "amsengagementd") || !strcmp(prog, "storekitd") ||
-               !strcmp(prog, "itunescloudd")) {
+               !strcmp(prog, "Podcasts")) {
         gRoles = kRoleKeychain | kRoleBagShim | kRoleFairPlayUA | kRoleAnisette | kRoleMescal | kRoleStoreCatalog;
     } else if (!strcmp(prog, "appleaccountd")) {
         gRoles = kRoleKeychain | kRoleAbsinthe | kRoleAnisette;
     } else if (!strcmp(prog, "Preferences")) {
         gRoles = kRoleKeychain | kRoleAbsinthe | kRoleFairPlayUA | kRoleAnisette | kRoleMescal;
-    } else if (!strcmp(prog, "ind") || !strcmp(prog, "familycircled") || !strcmp(prog, "cloudd") ||
-               !strcmp(prog, "cdpd")) {
+    } else if (!strcmp(prog, "ind") || !strcmp(prog, "familycircled") || !strcmp(prog, "cloudd")) {
         gRoles = kRoleKeychain | kRoleAbsinthe | kRoleAnisette;
     }
     if (gRoles != kRoleNone) {

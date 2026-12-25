@@ -60,7 +60,7 @@ Local `upstream-sheng/*` tracking refs belong to the upstream sheng repository. 
 | --- | --- |
 | `board.toml` | Default iOS 18 configuration plus explicit iOS 18/iOS 27 overrides; shared firmware, device-tree and partition settings |
 | `porting.toml` | Structured findings, completion criteria, and separately labelled host/device evidence; historical entries retain their original OS and revision |
-| `feeds.toml` | SM8550 feed pinned to `69cbd21c3b1172c7f5263ac5720302331170791c`; do not upgrade without evidence |
+| `feeds.toml` | SM8550 feed pinned to `2dc650ca76ae38715cd0712e60a44b14fe251745`; do not upgrade without evidence |
 | `configs/nuwa_ios18_defconfig`, `configs/nuwa_ios27_defconfig` | Version-specific kernel configuration |
 | `dts/nuwa.dts` | Board memory, CPU topology, UFS, GPU and splash reservations |
 | `patches/xnu-11417/series` | Ordered iOS 18 device patch series |
@@ -78,7 +78,7 @@ Do not delete `0001` because its name says iOS 27, or retain only `0003` because
 
 ## Host validation
 
-Use the CI-pinned UniXNU checkout (`6a8a3639b16b2bae452034e3701b03d8d9a4b111`) with this device's `unixnu-patches/*.patch` applied. From that checkout, with the device repository at `../UniXNU-nuwa`:
+Use the CI-pinned UniXNU checkout (`137740473de6ce9026484f69eb3c5d1703cf77ee`) with this device's `unixnu-patches/*.patch` applied. From that checkout, with the device repository at `../UniXNU-nuwa`:
 
 ```sh
 ./unixnu defconfig nuwa_ios18_defconfig -D ../UniXNU-nuwa --os ios-18.6.2-22G100

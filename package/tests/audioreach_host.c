@@ -115,16 +115,6 @@ int main(void)
     CHECK(n && blocks(b, n, iid, id, off, 8) == 4 && id[2] == 0x08001063 && le32(b + off[2]) == 1 && le32(b + off[2] + 4) == 4 && le32(b + off[2] + 8) == 1);
     n = ar_config_capture_stream(b, sizeof b, 1, 18, &mono);
     CHECK(n && blocks(b, n, iid, id, off, 8) == 2 && iid[1] == AR_IID_CAP_ENC);
-    /* Opt-in stereo capture: 2ch media format plus channel_mask 3 (both codec DMA channels). */
-    n = ar_config_mic_device(b, sizeof b, 1, 23, &stereo, 3);
-    CHECK(n && blocks(b, n, iid, id, off, 8) == 4 && id[2] == 0x08001063);
-    CHECK(le16(b + off[0] + 6) == 2 && le32(b + off[2]) == 1 && le32(b + off[2] + 4) == 4 && le32(b + off[2] + 8) == 3);
-    n = ar_config_capture_stream(b, sizeof b, 1, 24, &stereo);
-    CHECK(n && blocks(b, n, iid, id, off, 8) == 2);
-    for (int i = 0; i < 2; ++i) {
-        CHECK(le32(b + off[i] - 8) == 32 && le16(b + off[i] + 12) == 16 && le16(b + off[i] + 26) == 2);
-        CHECK(b[off[i] + 28] == 1 && b[off[i] + 29] == 2);
-    }
     n = ar_read(b, sizeof b, 1, 19, 0xa000ull, 0x56, 1920);
     CHECK(n == 24 + 32 && gpr_decode(b, n, &p) == GprOk && p.dst_port == AR_IID_CAP_SHMEM);
 
@@ -144,10 +134,8 @@ int main(void)
     n = gpr_encode(b, sizeof b, &r, words, 32);
     CHECK(ar_parse(b, n, &a) == ArWriteDone && a.address == 0x9000 && a.handle == 0x55);
     r.opcode = AR_OP_READ_DONE; words[0] = 0; words[1] = 0xa000; words[2] = 0; words[3] = 0x56; words[4] = 1920;
-    words[5] = 0x00001234u; words[6] = 0x9abcdef0u;   /* timestamp_lsw/msw, not a byte offset */
-    n = gpr_encode(b, sizeof b, &r, words, 28);
-    CHECK(ar_parse(b, n, &a) == ArReadDone && a.address == 0xa000 && a.data_bytes == 1920 && a.offset == 0);
-    CHECK(ar_parse(b, n, NULL) == ArBad);
+    n = gpr_encode(b, sizeof b, &r, words, 40);
+    CHECK(ar_parse(b, n, &a) == ArReadDone && a.address == 0xa000 && a.data_bytes == 1920);
     CHECK(ar_parse(b, 10, &a) == ArBad);
     r.opcode = GPR_OP_APM_SPF_STATE; words[0] = 1;
     n = gpr_encode(b, sizeof b, &r, words, 4);
