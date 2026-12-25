@@ -1515,7 +1515,10 @@ class IO80211APIUserClient : public IOUserClient {
     }
   }
 };
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-variable"
 OSDefineMetaClassAndStructors(IO80211APIUserClient, IOUserClient);
+#pragma clang diagnostic pop
 
 class IO80211P2PInterface : public IO80211Interface {
   OSDeclareDefaultStructors(IO80211P2PInterface);
@@ -1534,7 +1537,10 @@ class IO80211P2PInterface : public IO80211Interface {
     return kIOReturnSuccess;
   }
 };
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-variable"
 OSDefineMetaClassAndStructors(IO80211P2PInterface, IO80211Interface);
+#pragma clang diagnostic pop
 
 namespace {
 errno_t awdl_if_output(ifnet_t, mbuf_t m) {
