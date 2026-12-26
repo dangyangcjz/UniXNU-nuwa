@@ -105,9 +105,9 @@
   # keeps only the switches that must win or that userspace reads from raw kern.bootargs.
   "aks=1",
   "aks-sls=3",
-  # SSC sensors: mode 3 streams + 0x10 orientation + 0x20 light + 0x40 proximity + 0x80 sensor-only descriptor +
-  # 0x100 FastRPC reverse file service + 0x200 compass/device-motion HID (0x3f3 = 1011; rollback to 115).
-  "sensors=1011",
+  # Regression A/B: disable the entire SSC sensor/HID/FastRPC path. sensors=0 makes HidInputProbe skip
+  # NuwaSensorHid static initialization and nuwa_sensors_probe_start(); sensors-prox-on is inert in this build.
+  "sensors=0",
   "sensors-prox-on=1",
   "touch=4",
   "touch-hid=1",
